@@ -176,3 +176,146 @@ def test_proxy_strips_agent_meta_and_preserves_tool_calls() -> None:
         status_resp = client.get("/v1/aip/status")
         assert status_resp.status_code == 200
         assert status_resp.json()["backends"][0]["prefix_cache_hits_total"] == 128
+
+
+async def test_http_backend_calibrates_block_count_from_prometheus() -> None:
+    mock = FastAPI()
+
+    @mock.get("/metrics")
+    async def metrics() -> Response:
+        text = (
+            'vllm:kv_cache_usage_perc{model_name="Qwen/Qwen3-0.6B"} 0.25\n'
+            'vllm:cache_config_info{block_size="32",num_gpu_blocks="2048"} 1.0\n'
+        )
+        return Response(content=text, media_type="text/plain")
+
+    backend = HttpOpenAIBackend(
+        backend_id="vllm-cal",
+        base_url="http://mock-vllm",
+        default_total_kv_blocks=512,
+    )
+    await backend._client.aclose()
+    backend._client = httpx.AsyncClient(
+        base_url="http://mock-vllm", transport=httpx.ASGITransport(app=mock)
+    )
+    try:
+        snap = await backend.get_snapshot()
+        assert snap.total_kv_blocks == 2048
+        assert snap.used_kv_blocks == 512
+    finally:
+        await backend.close()
+
+
+async def test_scheduler_synthesizes_live_http_telemetry() -> None:
+    from aip.config import BackendKind
+    from aip.models import InferenceRequestMeta, NodeRole, RequestOutcome
+    from aip.scheduler import build_scheduler_for_policy
+
+    mock_app = _build_mock_vllm_app()
+    backend = HttpOpenAIBackend(
+        backend_id="vllm-0",
+        base_url="http://mock-vllm",
+        default_total_kv_blocks=1000,
+    )
+    await backend._client.aclose()
+    backend._client = httpx.AsyncClient(
+        base_url="http://mock-vllm", transport=httpx.ASGITransport(app=mock_app)
+    )
+
+    try:
+        sched = build_scheduler_for_policy(
+            policy_kind=PolicyKind.TASK_AWARE_FULL,
+            backends={"vllm-0": backend},
+            settings=AIPSettings(
+                policy=PolicyKind.TASK_AWARE_FULL,
+                backend_type=BackendKind.HTTP_OPENAI,
+            ),
+        )
+        meta1 = InferenceRequestMeta(
+            request_id="req-1",
+            tenant_id="t1",
+            session_id="s1",
+            task_id="task-1",
+            node_id="n0",
+            node_role=NodeRole.PLANNER,
+            prompt_token_count=200,
+            max_output_tokens=60,
+            arrival_ts_ms=0.0,
+        )
+        dec1 = await sched.acquire_schedule(meta1)
+        assert dec1.admitted and dec1.lease is not None
+
+        # While meta1 is active, refresh_snapshots synthesizes active_decode_tokens > 0
+        snaps_inflight = await sched.refresh_snapshots()
+        assert snaps_inflight[0].active_decode_tokens >= 230
+
+        await sched.release_schedule(
+            dec1.lease,
+            RequestOutcome(
+                request_id="req-1",
+                backend_id="vllm-0",
+                success=True,
+                prompt_tokens=200,
+                output_tokens=40,
+                ttft_ms=140.0,
+                tpot_ms=18.0,
+            ),
+            is_terminal_node=True,
+        )
+
+        snaps_after = await sched.refresh_snapshots()
+        assert snaps_after[0].avg_ttft_ms == 140.0
+        assert snaps_after[0].avg_tpot_ms == 18.0
+    finally:
+        await backend.close()
+
+
+def test_proxy_extracts_dag_sibling_and_tool_wait_headers() -> None:
+    mock_app = _build_mock_vllm_app()
+    backend = HttpOpenAIBackend(
+        backend_id="vllm-0",
+        base_url="http://mock-vllm",
+        default_total_kv_blocks=1000,
+    )
+    backend._client = httpx.AsyncClient(
+        base_url="http://mock-vllm", transport=httpx.ASGITransport(app=mock_app)
+    )
+    tok_calls: list[str] = []
+
+    def fake_tok(txt: str) -> list[int]:
+        tok_calls.append(txt)
+        return [idx for idx, _ in enumerate(txt.split())]
+
+    app = create_app(
+        settings=AIPSettings(policy=PolicyKind.TASK_AWARE_FULL, kv_block_size_tokens=32),
+        backends={"vllm-0": backend},
+        tokenizer_fn=fake_tok,
+    )
+    with TestClient(app) as client:
+        resp = client.post(
+            "/v1/chat/completions",
+            headers={
+                "X-AIP-Tenant-Id": "t-dag",
+                "X-AIP-Session-Id": "sess-hdr",
+                "X-AIP-Task-Id": "task-hdr",
+                "X-AIP-Node-Id": "w2",
+                "X-AIP-Role": "worker",
+                "X-AIP-Completed-Siblings": "3",
+                "X-AIP-Total-Siblings": "4",
+                "X-AIP-Barrier-Wait-Ms": "720.5",
+                "X-AIP-Expected-Tool-Wait-Ms": "1100.0",
+            },
+            json={
+                "model": "Qwen/Qwen3-0.6B",
+                "messages": [{"role": "user", "content": " ".join(["tok"] * 64)}],
+            },
+        )
+        assert resp.status_code == 200
+        assert len(tok_calls) == 1
+        ws = app.state.scheduler.dag_tracker.get_working_set("task-hdr")
+        assert ws is not None
+        assert ws.completed_siblings == 3
+        assert ws.total_siblings == 4
+        assert ws.barrier_pressure == 0.75
+        assert ws.expected_tool_ready_ts_ms is not None
+

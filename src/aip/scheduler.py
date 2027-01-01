@@ -2,12 +2,14 @@ import asyncio
 import contextlib
 import time
 import uuid
+from collections import deque
 from collections.abc import Mapping, Sequence
 from math import ceil
 from typing import Any
 
 from aip.admission import (
     BackendDispatchGate,
+    BackendUnavailableError,
     PassthroughAdmissionController,
     TaskAwareAdmissionController,
     ThunderAgentSessionController,
@@ -75,6 +77,8 @@ class PilotSchedulerService:
         )
 
         self._active_leases: dict[str, tuple[InferenceRequestMeta, DispatchLease]] = {}
+        self._backend_ttft_history: dict[str, deque[float]] = {}
+        self._backend_tpot_history: dict[str, deque[float]] = {}
         self._last_snapshots: list[BackendSnapshot] = []
         self._poll_task: asyncio.Task[None] | None = None
         self._stopped = False
@@ -100,9 +104,31 @@ class PilotSchedulerService:
         return list(self._last_snapshots)
 
     async def refresh_snapshots(self) -> list[BackendSnapshot]:
+        active_tokens_by_backend: dict[str, int] = {}
+        for meta, lease in self._active_leases.values():
+            est_tokens = meta.prompt_token_count + max(1, meta.max_output_tokens // 2)
+            active_tokens_by_backend[lease.backend_id] = (
+                active_tokens_by_backend.get(lease.backend_id, 0) + est_tokens
+            )
+
         snaps: list[BackendSnapshot] = []
         for backend_id, backend in self.backends.items():
             snap = await backend.get_snapshot()
+            updates: dict[str, Any] = {}
+            if snap.health != BackendHealth.UNHEALTHY:
+                if snap.active_decode_tokens == 0 and backend_id in active_tokens_by_backend:
+                    updates["active_decode_tokens"] = active_tokens_by_backend[backend_id]
+                if snap.avg_ttft_ms == 0.0:
+                    ttft_hist = self._backend_ttft_history.get(backend_id)
+                    if ttft_hist:
+                        updates["avg_ttft_ms"] = sum(ttft_hist) / len(ttft_hist)
+                if snap.avg_tpot_ms == 0.0:
+                    tpot_hist = self._backend_tpot_history.get(backend_id)
+                    if tpot_hist:
+                        updates["avg_tpot_ms"] = sum(tpot_hist) / len(tpot_hist)
+            if updates:
+                snap = snap.model_copy(update=updates)
+
             snaps.append(snap)
             BACKEND_KV_USAGE_RATIO.labels(backend_id=backend_id).set(snap.kv_usage_ratio)
             BACKEND_PREEMPTIONS_TOTAL.labels(backend_id=backend_id).set(
@@ -118,7 +144,11 @@ class PilotSchedulerService:
                 invalidate = getattr(self.router, "invalidate_backend", None)
                 if callable(invalidate):
                     invalidate(backend_id)
+                invalidate_adm = getattr(self.admission, "invalidate_backend", None)
+                if callable(invalidate_adm):
+                    invalidate_adm(backend_id)
         self._last_snapshots = snaps
+        self.dispatch_gate.on_snapshots(snaps)
         return snaps
 
     async def _telemetry_loop(self) -> None:
@@ -135,7 +165,26 @@ class PilotSchedulerService:
         if self.trace_sink is not None:
             await self.trace_sink.emit(event)
 
-    async def acquire_schedule(self, meta: InferenceRequestMeta) -> SchedulingDecision:
+    def _select_backend_with_exclusions(
+        self,
+        meta: InferenceRequestMeta,
+        snapshots: Sequence[BackendSnapshot],
+        exclude_backends: set[str] | None,
+    ) -> str:
+        if exclude_backends:
+            if isinstance(self.router, CacheAwareRouter):
+                return self.router.select_backend(
+                    meta, snapshots, exclude_backends=exclude_backends
+                )
+            filtered = [s for s in snapshots if s.backend_id not in exclude_backends]
+            return self.router.select_backend(meta, filtered)
+        return self.router.select_backend(meta, snapshots)
+
+    async def acquire_schedule(
+        self,
+        meta: InferenceRequestMeta,
+        exclude_backends: set[str] | None = None,
+    ) -> SchedulingDecision:
         t0 = time.perf_counter_ns()
         working_set = self.dag_tracker.register_arrival(meta)
         snapshots = await self.refresh_snapshots()
@@ -178,8 +227,9 @@ class PilotSchedulerService:
         if queue_wait_ms > 0.0:
             snapshots = await self.refresh_snapshots()
 
+        excluded = set(exclude_backends) if exclude_backends else set()
         try:
-            backend_id = self.router.select_backend(meta, snapshots)
+            backend_id = self._select_backend_with_exclusions(meta, snapshots, excluded)
         except RuntimeError:
             t1 = time.perf_counter_ns()
             overhead_ms = ((t_pre_wait - t0) + (t1 - t_post_wait)) / 1_000_000.0
@@ -194,9 +244,125 @@ class PilotSchedulerService:
         if callable(on_disp):
             on_disp(meta, backend_id)
 
+        healthy_count = sum(
+            1
+            for s in snapshots
+            if s.health != BackendHealth.UNHEALTHY and s.backend_id not in excluded
+        )
         t_pre_gate = time.perf_counter_ns()
+        gate_waited_ns = 0
         try:
-            await self.dispatch_gate.acquire(backend_id, meta, working_set)
+            try:
+                acquired = await self.dispatch_gate.acquire(
+                    backend_id,
+                    meta,
+                    working_set,
+                    allow_reroute=(healthy_count >= 2),
+                )
+            except BackendUnavailableError:
+                t_fail_gate = time.perf_counter_ns()
+                on_abort_fin = getattr(self.router, "on_request_finished", None)
+                if callable(on_abort_fin):
+                    on_abort_fin(
+                        meta,
+                        backend_id,
+                        RequestOutcome(
+                            request_id=meta.request_id,
+                            backend_id=backend_id,
+                            success=False,
+                        ),
+                    )
+                excluded.add(backend_id)
+                fresh_snaps = await self.refresh_snapshots()
+                try:
+                    backend_id = self._select_backend_with_exclusions(
+                        meta, fresh_snaps, excluded
+                    )
+                except RuntimeError:
+                    t1 = time.perf_counter_ns()
+                    overhead_ms = ((t_pre_wait - t0) + (t1 - t_post_wait)) / 1_000_000.0
+                    return SchedulingDecision(
+                        admitted=False,
+                        reject_reason="no_healthy_backend",
+                        queue_wait_ms=max(0.0, self._clock.now_ms() - t_wait_start_ms),
+                        scheduler_overhead_ms=overhead_ms,
+                    )
+                if callable(on_disp):
+                    on_disp(meta, backend_id)
+                t_resume_fail = time.perf_counter_ns()
+                await self.dispatch_gate.acquire(
+                    backend_id, meta, working_set, allow_reroute=False
+                )
+                t_post_fail = time.perf_counter_ns()
+                gate_waited_ns = (t_fail_gate - t_pre_gate) + (t_post_fail - t_resume_fail)
+                acquired = True
+
+            if not acquired:
+                t_mid_gate = time.perf_counter_ns()
+                on_abort_fin = getattr(self.router, "on_request_finished", None)
+                if callable(on_abort_fin):
+                    on_abort_fin(
+                        meta,
+                        backend_id,
+                        RequestOutcome(
+                            request_id=meta.request_id,
+                            backend_id=backend_id,
+                            success=False,
+                        ),
+                    )
+                fresh_snaps = await self.refresh_snapshots()
+                first_backend_id = backend_id
+                snap_map = {s.backend_id: s for s in fresh_snaps}
+                reroute_excl = excluded | {first_backend_id}
+                eligible_snaps = [
+                    s
+                    for s in fresh_snaps
+                    if s.backend_id not in reroute_excl
+                    and s.health != BackendHealth.UNHEALTHY
+                    and s.kv_usage_ratio < 0.72
+                    and self.dispatch_gate.queued_count(s.backend_id) == 0
+                ]
+                if eligible_snaps:
+                    try:
+                        if isinstance(self.router, CacheAwareRouter):
+                            alt_id = self.router.select_backend(
+                                meta, fresh_snaps, exclude_backends=reroute_excl
+                            )
+                        else:
+                            alt_id = self.router.select_backend(meta, eligible_snaps)
+                        alt_snap = snap_map.get(alt_id)
+                        if (
+                            alt_snap is not None
+                            and alt_snap.kv_usage_ratio < 0.72
+                            and self.dispatch_gate.queued_count(alt_id) == 0
+                        ):
+                            backend_id = alt_id
+                        else:
+                            backend_id = first_backend_id
+                    except RuntimeError:
+                        backend_id = first_backend_id
+                else:
+                    backend_id = first_backend_id
+                if callable(on_disp):
+                    on_disp(meta, backend_id)
+                t_resume_gate = time.perf_counter_ns()
+                await self.dispatch_gate.acquire(
+                    backend_id, meta, working_set, allow_reroute=False
+                )
+                t_post_gate = time.perf_counter_ns()
+                gate_waited_ns = (t_mid_gate - t_pre_gate) + (t_post_gate - t_resume_gate)
+            elif gate_waited_ns == 0:
+                t_post_gate = time.perf_counter_ns()
+                gate_waited_ns = t_post_gate - t_pre_gate
+        except BackendUnavailableError:
+            t1 = time.perf_counter_ns()
+            overhead_ms = ((t_pre_wait - t0) + (t1 - t_post_wait)) / 1_000_000.0
+            return SchedulingDecision(
+                admitted=False,
+                reject_reason="no_healthy_backend",
+                queue_wait_ms=max(0.0, self._clock.now_ms() - t_wait_start_ms),
+                scheduler_overhead_ms=overhead_ms,
+            )
         except BaseException:
             on_abort_fin = getattr(self.router, "on_request_finished", None)
             if callable(on_abort_fin):
@@ -210,7 +376,6 @@ class PilotSchedulerService:
                     ),
                 )
             raise
-        t_post_gate = time.perf_counter_ns()
         queue_wait_ms = max(0.0, self._clock.now_ms() - t_wait_start_ms)
 
         on_adm_disp = getattr(self.admission, "on_request_dispatched", None)
@@ -239,9 +404,10 @@ class PilotSchedulerService:
         self._active_leases[lease.lease_id] = (meta, lease)
 
         t1 = time.perf_counter_ns()
-        overhead_ms = (
-            (t_pre_wait - t0) + (t_pre_gate - t_post_wait) + (t1 - t_post_gate)
-        ) / 1_000_000.0
+        overhead_ms = max(
+            0.0,
+            ((t_pre_wait - t0) + (t1 - t_post_wait) - gate_waited_ns) / 1_000_000.0,
+        )
         SCHEDULER_OVERHEAD_MS.labels(policy=self.policy_kind.value).observe(overhead_ms)
 
         await self._emit(
@@ -304,10 +470,17 @@ class PilotSchedulerService:
             policy=self.policy_kind.value, tenant_id=lease.tenant_id, outcome=outcome_label
         ).inc()
         if outcome.success:
+            if outcome.ttft_ms > 0.0:
+                self._backend_ttft_history.setdefault(
+                    lease.backend_id, deque(maxlen=64)
+                ).append(outcome.ttft_ms)
             REQUEST_TTFT_MS.labels(
                 policy=self.policy_kind.value, tenant_id=lease.tenant_id
             ).observe(outcome.ttft_ms)
             if outcome.tpot_ms > 0:
+                self._backend_tpot_history.setdefault(
+                    lease.backend_id, deque(maxlen=64)
+                ).append(outcome.tpot_ms)
                 REQUEST_TPOT_MS.labels(
                     policy=self.policy_kind.value, tenant_id=lease.tenant_id
                 ).observe(outcome.tpot_ms)
@@ -408,17 +581,22 @@ def build_scheduler_for_policy(
             alpha_max=cfg.kv_watermark_max,
             tenant_weights=tenant_weights,
             enable_tool_wait_backfill=cfg.enable_tool_wait_backfill,
-        )
-        router = CacheAwareRouter(
-            block_size=cfg.kv_block_size_tokens,
-            clock=clk,
-            fanout_cap_per_backend=fanout_cap_per_backend,
+            slo_reject_grace_ratio=cfg.slo_reject_grace_ratio,
+            tenant_cost_half_life_ms=cfg.tenant_cost_half_life_ms,
+            max_tenant_kv_share=cfg.max_tenant_kv_share,
         )
         dispatch_gate = BackendDispatchGate(
             max_inflight_per_backend=cfg.max_backend_inflight,
             clock=clk,
             unlimited=False,
             dag_tracker=dag_tracker,
+            reroute_wait_ms=cfg.dispatch_reroute_wait_ms,
+        )
+        router = CacheAwareRouter(
+            block_size=cfg.kv_block_size_tokens,
+            clock=clk,
+            fanout_cap_per_backend=fanout_cap_per_backend,
+            queued_lookup=dispatch_gate.queued_count,
         )
 
     return PilotSchedulerService(

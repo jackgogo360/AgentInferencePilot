@@ -91,6 +91,9 @@ class TaskAwareAdmissionController:
         max_queue_wait_ms: float = 30_000.0,
         tenant_weights: dict[str, float] | None = None,
         enable_tool_wait_backfill: bool = True,
+        slo_reject_grace_ratio: float = 1.08,
+        tenant_cost_half_life_ms: float = 30_000.0,
+        max_tenant_kv_share: float = 0.75,
     ) -> None:
         self._dag_tracker = dag_tracker
         self._clock: Clock = clock or RealClock()
@@ -103,12 +106,18 @@ class TaskAwareAdmissionController:
         self._max_queue_wait_ms = max_queue_wait_ms
         self._tenant_weights: dict[str, float] = tenant_weights or {}
         self._enable_tool_wait_backfill = enable_tool_wait_backfill
+        self._slo_reject_grace_ratio = max(1.0, slo_reject_grace_ratio)
+        self._tenant_cost_half_life_ms = max(100.0, tenant_cost_half_life_ms)
+        self._max_tenant_kv_share = max(0.1, min(1.0, max_tenant_kv_share))
 
         self._clean_polls = 0
         self._pending: list[_PendingEntry] = []
         self._provisional_blocks = 0
         self._tenant_consumed_cost: dict[str, float] = {}
+        self._last_cost_decay_ts_ms: float = self._clock.now_ms()
         self._prev_preemption_totals: dict[str, int] = {}
+        self._ewma_tpot_ms = 4.0
+        self._ewma_prefill_ms = 60.0
         ADMISSION_WATERMARK_ALPHA.set(self._alpha)
 
     @property
@@ -122,7 +131,10 @@ class TaskAwareAdmissionController:
     def _min_remaining_exec_ms(
         self, meta: InferenceRequestMeta, working_set: TaskWorkingSet
     ) -> float:
-        per_turn_ms = max(120.0, meta.max_output_tokens * 4.0)
+        per_turn_ms = max(
+            100.0,
+            self._ewma_prefill_ms + meta.max_output_tokens * self._ewma_tpot_ms * 0.85,
+        )
         return per_turn_ms * max(1, working_set.remaining_critical_turns)
 
     def _is_slo_infeasible(
@@ -130,7 +142,10 @@ class TaskAwareAdmissionController:
     ) -> bool:
         if self._mode != AdmissionMode.STRICT_SLO or meta.task_deadline_ts_ms is None:
             return False
-        return (now_ms + self._min_remaining_exec_ms(meta, working_set)) > meta.task_deadline_ts_ms
+        span_ms = max(0.0, meta.task_deadline_ts_ms - meta.arrival_ts_ms)
+        grace_ms = span_ms * (self._slo_reject_grace_ratio - 1.0)
+        est_finish = now_ms + self._min_remaining_exec_ms(meta, working_set)
+        return est_finish > (meta.task_deadline_ts_ms + grace_ms)
 
     def _is_backfill_eligible(
         self, meta: InferenceRequestMeta | None, working_set: TaskWorkingSet
@@ -143,6 +158,46 @@ class TaskAwareAdmissionController:
         if window_ms < 400.0:
             return False
         return self._min_remaining_exec_ms(meta, working_set) <= 0.7 * window_ms
+
+    def _tenant_exceeds_share_cap(
+        self,
+        meta: InferenceRequestMeta | None,
+        working_set: TaskWorkingSet,
+        total_capacity: int,
+        phys_ratio: float,
+    ) -> bool:
+        if meta is None or self._max_tenant_kv_share >= 1.0 or total_capacity <= 0:
+            return False
+        prio_map = {"interactive": 3, "standard": 1, "batch": 0}
+        my_weight = max(0.1, self._tenant_weights.get(meta.tenant_id, 1.0))
+        my_prio = prio_map.get(meta.priority_class, 1)
+        higher_prio_waiting = any(
+            e.meta.tenant_id != meta.tenant_id
+            and (
+                prio_map.get(e.meta.priority_class, 1) > my_prio
+                or max(0.1, self._tenant_weights.get(e.meta.tenant_id, 1.0)) > my_weight
+            )
+            for e in self._pending
+        )
+        contended_low_weight = (
+            phys_ratio >= 0.60
+            and my_weight <= 1.0
+            and any(e.meta.tenant_id != meta.tenant_id for e in self._pending)
+        )
+        if not (higher_prio_waiting or contended_low_weight):
+            return False
+        tenant_provisional = sum(
+            e.working_set.predicted_peak_blocks
+            for e in self._pending
+            if e.counted_in_provisional and e.meta.tenant_id == meta.tenant_id
+        )
+        tenant_used = (
+            self._dag_tracker.get_tenant_inflight_blocks(meta.tenant_id) + tenant_provisional
+        )
+        return (
+            tenant_used + working_set.predicted_peak_blocks
+            > self._max_tenant_kv_share * total_capacity
+        )
 
     def _can_admit_new_task(
         self,
@@ -161,6 +216,7 @@ class TaskAwareAdmissionController:
         )
         observed_used = sum(s.used_kv_blocks for s in healthy) + self._provisional_blocks
         total_waiting = sum(s.waiting_requests for s in healthy)
+        phys_ratio = observed_used / total_capacity
 
         # When zero tasks are currently in flight, allow a single valid task up to raw capacity
         # so an oversized single task never starves permanently at the gate.
@@ -171,9 +227,44 @@ class TaskAwareAdmissionController:
         ):
             return True
 
+        if self._tenant_exceeds_share_cap(meta, working_set, total_capacity, phys_ratio):
+            return False
+
         effective_used = max(inflight_predicted, observed_used)
         if effective_used + working_set.predicted_peak_blocks <= budget:
             return total_waiting < len(healthy) * 8
+
+        has_tool_wait_overlap = (
+            (meta is not None and meta.expected_tool_wait_ms >= 400.0)
+            or self._dag_tracker.get_tool_wait_backfill_window_ms() >= 300.0
+        )
+
+        is_compact_single = (
+            meta is not None
+            and working_set.remaining_critical_turns <= 1
+            and meta.priority_class == "interactive"
+            and working_set.predicted_peak_blocks <= max(32, int(0.06 * total_capacity))
+        )
+        if is_compact_single:
+            fast_budget = min(0.95, max(self._alpha + 0.08, 0.93)) * total_capacity
+            if (
+                observed_used + working_set.predicted_peak_blocks <= fast_budget
+                and total_waiting < len(healthy) * 6
+            ):
+                return True
+
+        # Physical-waterline elastic admission: when physical KV on engines is uncrowded
+        # (<72%) AND either the arriving planner enters a long tool wait (>=400ms) or
+        # existing DAGs sit in tool waits (>=300ms), allow soft logical overlap while keeping
+        # a strict physical KV guard.
+        if phys_ratio < 0.72 and total_waiting < len(healthy) * 4 and has_tool_wait_overlap:
+            soft_budget = min(0.96, max(self._alpha + 0.12, 0.94)) * total_capacity
+            phys_budget = max(budget, 0.88 * total_capacity)
+            if (
+                observed_used + working_set.predicted_peak_blocks <= phys_budget
+                and inflight_predicted + working_set.predicted_peak_blocks <= soft_budget
+            ):
+                return True
 
         # Tool-Wait-Aware Short-Task Backfill:
         # While admitted DAGs sit idle in WAITING_TOOL, admit short tasks whose execution
@@ -190,7 +281,21 @@ class TaskAwareAdmissionController:
 
         return False
 
+    def _decay_tenant_costs(self, now_ms: float) -> None:
+        dt_ms = max(0.0, now_ms - self._last_cost_decay_ts_ms)
+        if dt_ms <= 0.0:
+            return
+        decay = 0.5 ** (dt_ms / self._tenant_cost_half_life_ms)
+        for tid in list(self._tenant_consumed_cost.keys()):
+            val = self._tenant_consumed_cost[tid] * decay
+            if val < 1e-3:
+                del self._tenant_consumed_cost[tid]
+            else:
+                self._tenant_consumed_cost[tid] = val
+        self._last_cost_decay_ts_ms = now_ms
+
     def _score_pending_entry(self, entry: _PendingEntry, now_ms: float) -> float:
+        self._decay_tenant_costs(now_ms)
         meta = entry.meta
         ws = entry.working_set
         wait_ms = max(0.0, now_ms - entry.enqueue_ts_ms)
@@ -218,9 +323,13 @@ class TaskAwareAdmissionController:
         return class_bonus * 10.0 + fairness_score + urgency + size_bias + backfill_bonus + aging
 
     def _record_tenant_cost(self, tenant_id: str, blocks: int) -> None:
+        self._decay_tenant_costs(self._clock.now_ms())
         self._tenant_consumed_cost[tenant_id] = (
             self._tenant_consumed_cost.get(tenant_id, 0.0) + float(blocks)
         )
+
+    def invalidate_backend(self, backend_id: str) -> None:
+        self._prev_preemption_totals.pop(backend_id, None)
 
     async def admit_or_wait(
         self,
@@ -286,8 +395,13 @@ class TaskAwareAdmissionController:
 
         wait_budget_ms = self._max_queue_wait_ms
         if self._mode == AdmissionMode.STRICT_SLO and meta.task_deadline_ts_ms is not None:
+            span_ms = max(0.0, meta.task_deadline_ts_ms - meta.arrival_ts_ms)
+            grace_ms = span_ms * (self._slo_reject_grace_ratio - 1.0)
             slo_wait = (
-                meta.task_deadline_ts_ms - now_ms - self._min_remaining_exec_ms(meta, working_set)
+                meta.task_deadline_ts_ms
+                + grace_ms
+                - now_ms
+                - self._min_remaining_exec_ms(meta, working_set)
             )
             wait_budget_ms = min(wait_budget_ms, max(0.0, slo_wait))
 
@@ -400,6 +514,11 @@ class TaskAwareAdmissionController:
         if not healthy:
             return
 
+        healthy_tpots = [s.avg_tpot_ms for s in healthy if s.avg_tpot_ms > 0.0]
+        if healthy_tpots:
+            mean_snap_tpot = sum(healthy_tpots) / len(healthy_tpots)
+            self._ewma_tpot_ms = 0.85 * self._ewma_tpot_ms + 0.15 * min(60.0, mean_snap_tpot)
+
         new_preemption = False
         for s in healthy:
             prev = self._prev_preemption_totals.get(s.backend_id, 0)
@@ -416,7 +535,8 @@ class TaskAwareAdmissionController:
             if avg_kv < 0.84:
                 self._clean_polls += 1
                 if self._clean_polls >= self._recovery_polls:
-                    self._alpha = min(self._alpha_max, self._alpha + 0.03)
+                    step = 0.05 if avg_kv < 0.72 else 0.03
+                    self._alpha = min(self._alpha_max, self._alpha + step)
                     self._clean_polls = 0
             else:
                 self._clean_polls = 0
@@ -437,7 +557,15 @@ class TaskAwareAdmissionController:
         outcome: RequestOutcome,
         is_terminal_node: bool = False,
     ) -> None:
-        return
+        del meta, backend_id, is_terminal_node
+        if not outcome.success:
+            return
+        if outcome.tpot_ms > 0.0:
+            self._ewma_tpot_ms = 0.8 * self._ewma_tpot_ms + 0.2 * min(60.0, outcome.tpot_ms)
+        if outcome.ttft_ms > 0.0:
+            self._ewma_prefill_ms = 0.85 * self._ewma_prefill_ms + 0.15 * min(
+                500.0, outcome.ttft_ms
+            )
 
 
 @dataclass(slots=True)
@@ -492,6 +620,30 @@ class ThunderAgentSessionController:
         self._sessions: dict[str, _ThunderSessionState] = {}
         self._pending: list[_ThunderPendingEntry] = []
         self._provisional_by_pod: dict[str, int] = {}
+        self._invalidated_pods: set[str] = set()
+        self._last_snapshots: list[BackendSnapshot] = []
+
+    def invalidate_backend(self, backend_id: str) -> None:
+        """Clear sessions/waiters pinned to an UNHEALTHY pod so they re-home to healthy backups."""
+        self._invalidated_pods.add(backend_id)
+        self._provisional_by_pod.pop(backend_id, None)
+        for sess in self._sessions.values():
+            if sess.pod_id == backend_id:
+                sess.pod_id = ""
+                sess.status = "paused"
+                sess.active_requests = 0
+                sess.active_req_blocks.clear()
+        for entry in self._pending:
+            if entry.pod_id == backend_id:
+                entry.pod_id = ""
+                entry.counted_in_provisional = False
+        healthy_backups = [
+            s
+            for s in self._last_snapshots
+            if s.backend_id != backend_id and s.health != BackendHealth.UNHEALTHY
+        ]
+        if healthy_backups:
+            self.try_drain_pending(healthy_backups)
 
     @property
     def pending_count(self) -> int:
@@ -604,6 +756,12 @@ class ThunderAgentSessionController:
         snapshots: Sequence[BackendSnapshot],
     ) -> bool:
         del working_set  # ThunderAgent gate operates purely at session ledger level
+        self._last_snapshots = list(snapshots)
+        for snap in snapshots:
+            if snap.health == BackendHealth.UNHEALTHY:
+                self._invalidated_pods.add(snap.backend_id)
+            else:
+                self._invalidated_pods.discard(snap.backend_id)
         now_ms = self._clock.now_ms()
         pod = self._resolve_pod_snapshot(meta.session_id, snapshots)
         if pod is None:
@@ -680,8 +838,21 @@ class ThunderAgentSessionController:
                 self._pending.remove(entry)
             if not fut.done():
                 fut.cancel()
+            target_pod = (
+                entry.pod_id
+                if entry.pod_id and entry.pod_id not in self._invalidated_pods
+                else ""
+            )
+            if not target_pod:
+                resolved = self._resolve_pod_snapshot(meta.session_id, self._last_snapshots)
+                if resolved is None:
+                    ADMISSIONS_TOTAL.labels(
+                        tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
+                    ).inc()
+                    return False
+                target_pod = resolved.backend_id
             self._activate_session(
-                meta.session_id, pod.backend_id, needed_blocks, self._clock.now_ms()
+                meta.session_id, target_pod, needed_blocks, self._clock.now_ms()
             )
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="admit", reason="thunder_force_admit"
@@ -698,6 +869,12 @@ class ThunderAgentSessionController:
                 self._pending.remove(entry)
 
     def try_drain_pending(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        self._last_snapshots = list(snapshots)
+        for snap in snapshots:
+            if snap.health == BackendHealth.UNHEALTHY:
+                self._invalidated_pods.add(snap.backend_id)
+            else:
+                self._invalidated_pods.discard(snap.backend_id)
         if not self._pending:
             return
         now_ms = self._clock.now_ms()

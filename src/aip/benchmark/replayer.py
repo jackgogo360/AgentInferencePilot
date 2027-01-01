@@ -243,17 +243,10 @@ class TraceReplayer:
                 result.requests.append(rec)
                 return False
 
+            excluded_backends: set[str] = set()
             lease = decision.lease
-            backend = self._scheduler.backends[lease.backend_id]
-            backend_req = BackendRequest(
-                request_id=req_id,
-                raw_body=b"{}",
-                prompt_tokens=node.prompt_tokens,
-                max_output_tokens=node.output_tokens,
-                prefix_block_hashes=hashes,
-                stream=True,
-            )
-
+            queue_wait_total = decision.queue_wait_ms
+            overhead_total = decision.scheduler_overhead_ms
             first_tok_ms: float | None = None
             cached_tok = 0
             out_tok = 0
@@ -261,17 +254,61 @@ class TraceReplayer:
             recomputed = 0
             ok = True
             err: str | None = None
-            try:
-                async for chunk in backend.generate_stream(backend_req):
-                    if chunk.is_first_token and first_tok_ms is None:
-                        first_tok_ms = self._clock.now_ms()
-                    cached_tok = max(cached_tok, chunk.cached_prefix_tokens)
-                    out_tok = max(out_tok, chunk.generated_tokens)
-                    preempted = max(preempted, chunk.preempted_count)
-                    recomputed = max(recomputed, chunk.recomputed_tokens)
-            except Exception as exc:
-                ok = False
-                err = str(exc)
+
+            for attempt in range(2):
+                backend = self._scheduler.backends[lease.backend_id]
+                backend_req = BackendRequest(
+                    request_id=req_id,
+                    raw_body=b"{}",
+                    prompt_tokens=node.prompt_tokens,
+                    max_output_tokens=node.output_tokens,
+                    prefix_block_hashes=hashes,
+                    stream=True,
+                )
+                first_tok_ms = None
+                cached_tok = 0
+                out_tok = 0
+                preempted = 0
+                recomputed = 0
+                ok = True
+                err = None
+                try:
+                    async for chunk in backend.generate_stream(backend_req):
+                        if chunk.is_first_token and first_tok_ms is None:
+                            first_tok_ms = self._clock.now_ms()
+                        cached_tok = max(cached_tok, chunk.cached_prefix_tokens)
+                        out_tok = max(out_tok, chunk.generated_tokens)
+                        preempted = max(preempted, chunk.preempted_count)
+                        recomputed = max(recomputed, chunk.recomputed_tokens)
+                    break
+                except Exception as exc:
+                    ok = False
+                    err = str(exc)
+                    if (
+                        attempt == 0
+                        and first_tok_ms is None
+                        and len(self._scheduler.backends) > len(excluded_backends) + 1
+                    ):
+                        excluded_backends.add(lease.backend_id)
+                        fail_outcome = RequestOutcome(
+                            request_id=req_id,
+                            backend_id=lease.backend_id,
+                            success=False,
+                            prompt_tokens=node.prompt_tokens,
+                            error_message=err,
+                        )
+                        await self._scheduler.release_schedule(
+                            lease, fail_outcome, is_terminal_node=False
+                        )
+                        retry_dec = await self._scheduler.acquire_schedule(
+                            meta, exclude_backends=excluded_backends
+                        )
+                        queue_wait_total += retry_dec.queue_wait_ms
+                        overhead_total += retry_dec.scheduler_overhead_ms
+                        if retry_dec.admitted and retry_dec.lease is not None:
+                            lease = retry_dec.lease
+                            continue
+                    break
 
             end_ms = self._clock.now_ms()
             ttft = (
@@ -319,8 +356,8 @@ class TraceReplayer:
                 ttft_ms=ttft,
                 tpot_ms=tpot,
                 e2e_latency_ms=outcome.e2e_latency_ms,
-                queue_wait_ms=decision.queue_wait_ms,
-                scheduler_overhead_ms=decision.scheduler_overhead_ms,
+                queue_wait_ms=queue_wait_total,
+                scheduler_overhead_ms=overhead_total,
                 preempted_count=preempted,
                 recomputed_tokens=recomputed,
             )

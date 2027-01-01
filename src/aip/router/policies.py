@@ -1,6 +1,6 @@
 import math
 from collections import OrderedDict
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 from aip.clock import Clock, RealClock
 from aip.models import BackendHealth, BackendSnapshot, InferenceRequestMeta, RequestOutcome
@@ -85,6 +85,7 @@ class CacheAwareRouter:
         fanout_cap_per_backend: int = 2,
         fanout_spill_penalty: float = 4000.0,
         session_affinity_bonus: float = 256.0,
+        queued_lookup: Callable[[str], int] | None = None,
     ) -> None:
         self._block_size = block_size
         self._clock: Clock = clock or RealClock()
@@ -98,6 +99,7 @@ class CacheAwareRouter:
         self._fanout_cap = fanout_cap_per_backend
         self._fanout_spill_penalty = fanout_spill_penalty
         self._session_bonus = session_affinity_bonus
+        self._queued_lookup = queued_lookup
 
         # block_hash -> dict[backend_id, last_seen_ts_ms]
         self._prefix_index: OrderedDict[int, dict[str, float]] = OrderedDict()
@@ -137,12 +139,17 @@ class CacheAwareRouter:
 
         prefill_cost = self._w_prefill * miss_tokens
         decode_cost = self._w_decode * snap.active_decode_tokens
+        gate_queued = self._queued_lookup(snap.backend_id) if self._queued_lookup else 0
         effective_queue = max(
             snap.running_requests + snap.waiting_requests,
             self._backend_inflight.get(snap.backend_id, 0),
         )
         queue_overload = max(0, effective_queue - 6)
-        queue_cost = self._w_queue * effective_queue + 250.0 * (queue_overload**2)
+        queue_cost = (
+            self._w_queue * effective_queue
+            + 250.0 * (queue_overload**2)
+            + 600.0 * gate_queued
+        )
 
         inflight_tokens = self._backend_inflight_tokens.get(snap.backend_id, 0)
         asymmetric_work_cost = (
@@ -186,13 +193,21 @@ class CacheAwareRouter:
         self,
         meta: InferenceRequestMeta,
         snapshots: Sequence[BackendSnapshot],
+        exclude_backends: set[str] | None = None,
     ) -> str:
         healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
         if not healthy:
             raise RuntimeError("No healthy backend available for routing")
+        candidates = (
+            [s for s in healthy if s.backend_id not in exclude_backends]
+            if exclude_backends
+            else healthy
+        )
+        if not candidates:
+            candidates = healthy
         now_ms = self._clock.now_ms()
         chosen = min(
-            healthy,
+            candidates,
             key=lambda s: (self.score_backend(meta, s, now_ms), s.backend_id),
         )
         return chosen.backend_id

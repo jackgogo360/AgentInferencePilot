@@ -361,3 +361,164 @@ async def test_tool_wait_backfill_admits_short_task_while_dag_sleeps() -> None:
     )
     short_ws = dag.register_arrival(short)
     assert await ctrl.admit_or_wait(short, short_ws, snaps) is True
+
+
+async def test_continuous_tool_wait_decay() -> None:
+    clock = VirtualClock()
+    dag = DAGTracker(block_size=16, clock=clock)
+
+    async def scenario() -> None:
+        meta = InferenceRequestMeta(
+            request_id="decay:n0",
+            session_id="decay",
+            task_id="decay",
+            node_id="n0",
+            node_role=NodeRole.PLANNER,
+            prompt_token_count=1280,
+            max_output_tokens=320,  # 1600 tokens -> 100 predicted peak blocks
+            arrival_ts_ms=0.0,
+            expected_tool_wait_ms=1500.0,
+        )
+        ws = dag.register_arrival(meta)
+        dag.mark_admitted("decay", "decay:n0", "b0", reserved_blocks=ws.predicted_peak_blocks)
+        dag.mark_request_finished(
+            "decay",
+            "n0",
+            "decay:n0",
+            RequestOutcome(
+                request_id="decay:n0",
+                backend_id="b0",
+                success=True,
+                prompt_tokens=1280,
+                output_tokens=320,
+            ),
+            is_terminal_node=False,
+        )
+        post_ws = dag.get_working_set("decay")
+        assert post_ws is not None
+        peak = post_ws.predicted_peak_blocks
+
+        # At t=0 (rem_ms=1500): weight should decay down to ~0.15
+        eff_far = dag.get_effective_inflight_blocks()
+        assert eff_far <= int(0.20 * peak) + 1
+
+        # At t=600 (rem_ms=900): midpoint weight (1.0 - 0.85 * 0.5 = 0.575)
+        await clock.sleep_ms(600.0)
+        eff_mid = dag.get_effective_inflight_blocks()
+        assert eff_far < eff_mid < peak
+
+        # At t=1250 (rem_ms=250 <= 300): full weight 1.0 restored before wakeup
+        await clock.sleep_ms(650.0)
+        eff_near = dag.get_effective_inflight_blocks()
+        assert eff_near == peak
+
+    await clock.run(scenario())
+
+
+async def test_dispatch_gate_kv_limit_and_reroute() -> None:
+    clock = VirtualClock()
+    gate = BackendDispatchGate(max_inflight_per_backend=6, clock=clock, reroute_wait_ms=200.0)
+
+    # Under >=82% KV usage, effective_limit tightens to max(4, 6 - 3) = 4
+    gate.on_snapshots([_snap("b0", total=100, used=85)])
+    assert gate.effective_limit("b0") == 4
+
+    # Under normal KV usage (<82%), effective_limit restores to 6
+    gate.on_snapshots([_snap("b0", total=100, used=40)])
+    assert gate.effective_limit("b0") == 6
+
+    async def scenario() -> None:
+        gate.on_snapshots([_snap("b0", total=100, used=90)])  # cap = 4
+        for idx in range(4):
+            req = InferenceRequestMeta(
+                request_id=f"fill:{idx}",
+                session_id=f"fill-{idx}",
+                task_id=f"fill-{idx}",
+                node_id="n0",
+                prompt_token_count=128,
+                max_output_tokens=32,
+                arrival_ts_ms=clock.now_ms(),
+            )
+            assert await gate.acquire("b0", req, allow_reroute=True) is True
+
+        waiter = InferenceRequestMeta(
+            request_id="wait:0",
+            session_id="wait-0",
+            task_id="wait-0",
+            node_id="n0",
+            prompt_token_count=128,
+            max_output_tokens=32,
+            arrival_ts_ms=clock.now_ms(),
+        )
+        ok = await gate.acquire("b0", waiter, allow_reroute=True)
+        assert ok is False
+        assert gate.queued_count("b0") == 0
+        assert gate.inflight_count("b0") == 4
+
+        for _ in range(4):
+            gate.release("b0")
+
+    await clock.run(scenario())
+
+
+async def test_interactive_fast_lane_and_ewma_calibration() -> None:
+    clock = VirtualClock()
+    dag = DAGTracker(block_size=16, clock=clock)
+    ctrl = TaskAwareAdmissionController(
+        dag_tracker=dag,
+        clock=clock,
+        mode=AdmissionMode.STRICT_SLO,
+        alpha_init=0.82,
+        slo_reject_grace_ratio=1.10,
+    )
+
+    snaps = [_snap("b0", total=1000, used=850)]
+    bg = InferenceRequestMeta(
+        request_id="bg:n0",
+        session_id="bg",
+        task_id="bg",
+        node_id="n0",
+        node_role=NodeRole.PLANNER,
+        prompt_token_count=1024,
+        max_output_tokens=256,
+        arrival_ts_ms=0.0,
+    )
+    bg_ws = dag.register_arrival(bg)
+    dag.mark_admitted("bg", "bg:n0", "b0", reserved_blocks=bg_ws.predicted_peak_blocks)
+
+    # Compact interactive single-turn fits inside fast_budget (<= 93% of 1000) despite alpha=0.82
+    fast = InferenceRequestMeta(
+        request_id="fast:n0",
+        tenant_id="tenant-interactive",
+        session_id="fast",
+        task_id="fast",
+        node_id="n0",
+        node_role=NodeRole.SINGLE,
+        priority_class="interactive",
+        prompt_token_count=320,
+        max_output_tokens=48,  # ~23 blocks <= 6% of 1000
+        arrival_ts_ms=0.0,
+    )
+    fast_ws = dag.register_arrival(fast)
+    assert await ctrl.admit_or_wait(fast, fast_ws, snaps) is True
+
+    # EWMA telemetry & execution feedback updates internal estimate smoothly
+    prev_est = ctrl._min_remaining_exec_ms(fast, fast_ws)  # noqa: SLF001
+    for _ in range(5):
+        ctrl.on_request_finished(
+            fast,
+            "b0",
+            RequestOutcome(
+                request_id="fast:n0",
+                backend_id="b0",
+                success=True,
+                prompt_tokens=320,
+                output_tokens=48,
+                ttft_ms=220.0,
+                tpot_ms=16.0,
+            ),
+            is_terminal_node=True,
+        )
+    updated_est = ctrl._min_remaining_exec_ms(fast, fast_ws)  # noqa: SLF001
+    assert updated_est > prev_est
+

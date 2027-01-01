@@ -13,8 +13,10 @@ from aip.benchmark import (
     save_report,
     summarize_replay,
 )
+from aip.chaos import ChaosSchedule, FaultInjectingBackend
 from aip.clock import VirtualClock
 from aip.config import AdmissionMode, AIPSettings, PolicyKind
+from aip.interfaces import InferenceBackend
 from aip.scheduler import build_scheduler_for_policy
 
 
@@ -28,11 +30,14 @@ async def run_single_experiment(
     cluster = cfg_dict["cluster"]
     block_size = int(cluster.get("block_size", 16))
     num_backends = int(cluster.get("num_backends", 2))
+    chaos_cfg: dict[str, Any] = cfg_dict.get("chaos", {}) or {}
 
-    backends = {
-        f"sim-{idx}": DesSimBackend(
+    backends: dict[str, InferenceBackend] = {}
+    for idx in range(num_backends):
+        bid = f"sim-{idx}"
+        inner: InferenceBackend = DesSimBackend(
             DesSimConfig(
-                backend_id=f"sim-{idx}",
+                backend_id=bid,
                 total_kv_blocks=int(cluster.get("total_kv_blocks_per_backend", 640)),
                 block_size=block_size,
                 max_num_seqs=int(cluster.get("max_num_seqs", 24)),
@@ -43,8 +48,21 @@ async def run_single_experiment(
             ),
             clock=clock,
         )
-        for idx in range(num_backends)
-    }
+        if bid in chaos_cfg:
+            entry = chaos_cfg[bid] or {}
+            schedule = ChaosSchedule(
+                down_windows_ms=[
+                    (float(w[0]), float(w[1])) for w in entry.get("down_windows_ms", [])
+                ],
+                extra_ttft_ms=float(entry.get("extra_ttft_ms", 0.0)),
+                chunk_jitter_ms=float(entry.get("chunk_jitter_ms", 0.0)),
+                extra_kv_blocks=int(entry.get("extra_kv_blocks", 0)),
+                extra_preemptions_per_poll=int(entry.get("extra_preemptions_per_poll", 0)),
+                fail_mid_stream=bool(entry.get("fail_mid_stream", False)),
+            )
+            backends[bid] = FaultInjectingBackend(inner, schedule=schedule, clock=clock)
+        else:
+            backends[bid] = inner
 
     settings = AIPSettings(
         policy=policy,
