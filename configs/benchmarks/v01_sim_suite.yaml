@@ -1,0 +1,29 @@
+experiment_name: v01_sim_suite
+seeds: [42, 43, 44, 45, 46]
+workloads:
+  - react_coding
+  - multi_agent_fanout
+  - mixed_multitenant
+policies:
+  - round_robin
+  - shortest_queue
+  - cache_aware_only
+  - task_aware_full
+admission_mode: strict_slo
+cluster:
+  num_backends: 2
+  total_kv_blocks_per_backend: 640
+  block_size: 16
+  max_num_seqs: 24
+  prefill_tokens_per_sec: 20000.0
+  decode_base_step_ms: 4.0
+  decode_batch_coeff_ms: 0.25
+  decode_kv_coeff_ms: 0.0025
+tenant_weights:
+  tenant-interactive: 3.0
+  tenant-batch: 1.0
+  tenant-coding: 1.0
+  tenant-swarm: 1.0
+output:
+  markdown_path: outputs/v01_sim_report.md
+  json_path: outputs/v01_sim_report.json

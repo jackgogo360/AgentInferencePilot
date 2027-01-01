@@ -1,0 +1,808 @@
+import asyncio
+import math
+from collections.abc import Sequence
+from dataclasses import dataclass, field
+from typing import Any
+
+from aip.clock import Clock, RealClock
+from aip.config import AdmissionMode
+from aip.graph.dag_tracker import DAGTracker
+from aip.metrics import ADMISSION_WATERMARK_ALPHA, ADMISSIONS_TOTAL
+from aip.models import (
+    BackendHealth,
+    BackendSnapshot,
+    InferenceRequestMeta,
+    RequestOutcome,
+    TaskWorkingSet,
+)
+from aip.router.policies import ThunderAgentOriginRouter
+
+
+@dataclass(slots=True)
+class _PendingEntry:
+    meta: InferenceRequestMeta
+    working_set: TaskWorkingSet
+    enqueue_ts_ms: float
+    future: asyncio.Future[bool]
+    counted_in_provisional: bool = False
+    last_reason: str = "admitted"
+
+
+class PassthroughAdmissionController:
+    """No-op admission gate used for baseline strategies (RR / SQ / CacheAwareOnly)."""
+
+    async def admit_or_wait(
+        self,
+        meta: InferenceRequestMeta,
+        working_set: TaskWorkingSet,
+        snapshots: Sequence[BackendSnapshot],
+    ) -> bool:
+        healthy = any(s.health != BackendHealth.UNHEALTHY for s in snapshots)
+        if not healthy:
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
+            ).inc()
+            return False
+        ADMISSIONS_TOTAL.labels(
+            tenant_id=meta.tenant_id, decision="admit", reason="passthrough"
+        ).inc()
+        return True
+
+    def on_telemetry_update(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        return
+
+    def on_task_released(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        return
+
+    def on_request_dispatched(self, meta: InferenceRequestMeta, backend_id: str) -> None:
+        return
+
+    def on_request_finished(
+        self,
+        meta: InferenceRequestMeta,
+        backend_id: str,
+        outcome: RequestOutcome,
+        is_terminal_node: bool = False,
+    ) -> None:
+        return
+
+
+class TaskAwareAdmissionController:
+    """Cardea-inspired task-level admission controller with AIMD KV watermark & tenant DRR.
+
+    Key design insights:
+    - Keep waiting tasks OUTSIDE the inference engine so they hold zero KV blocks.
+    - Continuation turns of already-admitted tasks bypass the new-task gate so in-flight
+      workflows finish rapidly and release retained KV working sets.
+    - AIMD watermark dynamically tightens admission when preemptions or high KV pressure occur.
+    - Multi-tenant fairness uses weighted deficit accounting during congestion.
+    """
+
+    def __init__(
+        self,
+        dag_tracker: DAGTracker,
+        clock: Clock | None = None,
+        mode: AdmissionMode = AdmissionMode.STRICT_SLO,
+        alpha_init: float = 0.88,
+        alpha_min: float = 0.68,
+        alpha_max: float = 0.94,
+        recovery_polls: int = 2,
+        max_queue_size: int = 256,
+        max_queue_wait_ms: float = 30_000.0,
+        tenant_weights: dict[str, float] | None = None,
+        enable_tool_wait_backfill: bool = True,
+    ) -> None:
+        self._dag_tracker = dag_tracker
+        self._clock: Clock = clock or RealClock()
+        self._mode = mode
+        self._alpha = alpha_init
+        self._alpha_min = alpha_min
+        self._alpha_max = alpha_max
+        self._recovery_polls = recovery_polls
+        self._max_queue_size = max_queue_size
+        self._max_queue_wait_ms = max_queue_wait_ms
+        self._tenant_weights: dict[str, float] = tenant_weights or {}
+        self._enable_tool_wait_backfill = enable_tool_wait_backfill
+
+        self._clean_polls = 0
+        self._pending: list[_PendingEntry] = []
+        self._provisional_blocks = 0
+        self._tenant_consumed_cost: dict[str, float] = {}
+        self._prev_preemption_totals: dict[str, int] = {}
+        ADMISSION_WATERMARK_ALPHA.set(self._alpha)
+
+    @property
+    def watermark_alpha(self) -> float:
+        return self._alpha
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def _min_remaining_exec_ms(
+        self, meta: InferenceRequestMeta, working_set: TaskWorkingSet
+    ) -> float:
+        per_turn_ms = max(120.0, meta.max_output_tokens * 4.0)
+        return per_turn_ms * max(1, working_set.remaining_critical_turns)
+
+    def _is_slo_infeasible(
+        self, meta: InferenceRequestMeta, working_set: TaskWorkingSet, now_ms: float
+    ) -> bool:
+        if self._mode != AdmissionMode.STRICT_SLO or meta.task_deadline_ts_ms is None:
+            return False
+        return (now_ms + self._min_remaining_exec_ms(meta, working_set)) > meta.task_deadline_ts_ms
+
+    def _is_backfill_eligible(
+        self, meta: InferenceRequestMeta | None, working_set: TaskWorkingSet
+    ) -> bool:
+        if not self._enable_tool_wait_backfill or meta is None:
+            return False
+        if working_set.remaining_critical_turns > 2:
+            return False
+        window_ms = self._dag_tracker.get_tool_wait_backfill_window_ms()
+        if window_ms < 400.0:
+            return False
+        return self._min_remaining_exec_ms(meta, working_set) <= 0.7 * window_ms
+
+    def _can_admit_new_task(
+        self,
+        working_set: TaskWorkingSet,
+        snapshots: Sequence[BackendSnapshot],
+        meta: InferenceRequestMeta | None = None,
+    ) -> bool:
+        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not healthy:
+            return False
+
+        total_capacity = sum(s.total_kv_blocks for s in healthy)
+        budget = self._alpha * total_capacity
+        inflight_predicted = (
+            self._dag_tracker.get_inflight_predicted_blocks() + self._provisional_blocks
+        )
+        observed_used = sum(s.used_kv_blocks for s in healthy) + self._provisional_blocks
+        total_waiting = sum(s.waiting_requests for s in healthy)
+
+        # When zero tasks are currently in flight, allow a single valid task up to raw capacity
+        # so an oversized single task never starves permanently at the gate.
+        if (
+            self._dag_tracker.get_inflight_task_count() == 0
+            and self._provisional_blocks == 0
+            and working_set.predicted_peak_blocks <= total_capacity
+        ):
+            return True
+
+        effective_used = max(inflight_predicted, observed_used)
+        if effective_used + working_set.predicted_peak_blocks <= budget:
+            return total_waiting < len(healthy) * 8
+
+        # Tool-Wait-Aware Short-Task Backfill:
+        # While admitted DAGs sit idle in WAITING_TOOL, admit short tasks whose execution
+        # completes cleanly before the earliest WAITING_TOOL wakeup using active running headroom.
+        if self._is_backfill_eligible(meta, working_set):
+            running_predicted = (
+                self._dag_tracker.get_effective_inflight_blocks(for_short_backfill=True)
+                + self._provisional_blocks
+            )
+            backfill_budget = min(0.96, max(self._alpha + 0.08, 0.94)) * total_capacity
+            backfill_used = max(running_predicted, observed_used)
+            if backfill_used + working_set.predicted_peak_blocks <= backfill_budget:
+                return total_waiting < len(healthy) * 8
+
+        return False
+
+    def _score_pending_entry(self, entry: _PendingEntry, now_ms: float) -> float:
+        meta = entry.meta
+        ws = entry.working_set
+        wait_ms = max(0.0, now_ms - entry.enqueue_ts_ms)
+
+        # Urgency (Least-Slack-First)
+        urgency = 0.0
+        if meta.task_deadline_ts_ms is not None:
+            slack = (meta.task_deadline_ts_ms - now_ms) - self._min_remaining_exec_ms(meta, ws)
+            urgency = max(0.0, 5000.0 / max(50.0, slack))
+
+        # Priority class weight
+        class_bonus = {"interactive": 3.0, "standard": 1.0, "batch": 0.3}.get(
+            meta.priority_class, 1.0
+        )
+
+        # Tenant DRR fairness: favor tenants whose weighted consumed cost is lower
+        weight = max(0.1, self._tenant_weights.get(meta.tenant_id, 1.0))
+        consumed = self._tenant_consumed_cost.get(meta.tenant_id, 0.0)
+        fairness_score = weight * 1000.0 / (100.0 + consumed / weight)
+
+        # FinishBias (smaller footprint gets slight tie-break) + tool-wait backfill bonus + aging
+        size_bias = 500.0 / max(16, ws.predicted_peak_blocks)
+        backfill_bonus = 200.0 if self._is_backfill_eligible(meta, ws) else 0.0
+        aging = wait_ms / 500.0
+        return class_bonus * 10.0 + fairness_score + urgency + size_bias + backfill_bonus + aging
+
+    def _record_tenant_cost(self, tenant_id: str, blocks: int) -> None:
+        self._tenant_consumed_cost[tenant_id] = (
+            self._tenant_consumed_cost.get(tenant_id, 0.0) + float(blocks)
+        )
+
+    async def admit_or_wait(
+        self,
+        meta: InferenceRequestMeta,
+        working_set: TaskWorkingSet,
+        snapshots: Sequence[BackendSnapshot],
+    ) -> bool:
+        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not healthy:
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
+            ).inc()
+            return False
+
+        # Continuation turns of already-admitted tasks always bypass the new-task gate
+        if self._dag_tracker.is_task_admitted(meta.task_id):
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="admit", reason="continuation"
+            ).inc()
+            return True
+
+        now_ms = self._clock.now_ms()
+        if self._is_slo_infeasible(meta, working_set, now_ms):
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="slo_infeasible"
+            ).inc()
+            return False
+
+        can_bypass_pending = not self._pending or (
+            self._is_backfill_eligible(meta, working_set)
+            and all((now_ms - e.enqueue_ts_ms) < 4000.0 for e in self._pending)
+        )
+        if can_bypass_pending and self._can_admit_new_task(
+            working_set, snapshots, meta=meta
+        ):
+            self._record_tenant_cost(meta.tenant_id, working_set.predicted_peak_blocks)
+            reason = (
+                "backfill"
+                if self._pending or self._is_backfill_eligible(meta, working_set)
+                else "immediate"
+            )
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="admit", reason=reason
+            ).inc()
+            return True
+
+        if len(self._pending) >= self._max_queue_size:
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="queue_full"
+            ).inc()
+            return False
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        entry = _PendingEntry(
+            meta=meta,
+            working_set=working_set,
+            enqueue_ts_ms=now_ms,
+            future=fut,
+        )
+        self._pending.append(entry)
+        self._clock.bump()
+
+        wait_budget_ms = self._max_queue_wait_ms
+        if self._mode == AdmissionMode.STRICT_SLO and meta.task_deadline_ts_ms is not None:
+            slo_wait = (
+                meta.task_deadline_ts_ms - now_ms - self._min_remaining_exec_ms(meta, working_set)
+            )
+            wait_budget_ms = min(wait_budget_ms, max(0.0, slo_wait))
+
+        timeout_task: asyncio.Task[None] = asyncio.create_task(self._clock.sleep_ms(wait_budget_ms))
+        waiters: set[asyncio.Future[Any]] = {fut, timeout_task}
+        try:
+            done, _ = await asyncio.wait(
+                waiters,
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            if fut in done:
+                admitted = fut.result()
+                if admitted:
+                    ADMISSIONS_TOTAL.labels(
+                        tenant_id=meta.tenant_id, decision="admit", reason="queued"
+                    ).inc()
+                else:
+                    ADMISSIONS_TOTAL.labels(
+                        tenant_id=meta.tenant_id, decision="reject", reason=entry.last_reason
+                    ).inc()
+                return admitted
+
+            # Timed out waiting at gate -> shed load
+            if entry in self._pending:
+                self._pending.remove(entry)
+            if not fut.done():
+                fut.cancel()
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="queue_timeout"
+            ).inc()
+            return False
+        finally:
+            if entry.counted_in_provisional:
+                self._provisional_blocks = max(
+                    0, self._provisional_blocks - working_set.predicted_peak_blocks
+                )
+                entry.counted_in_provisional = False
+            if not timeout_task.done():
+                timeout_task.cancel()
+            if entry in self._pending:
+                self._pending.remove(entry)
+
+    def try_drain_pending(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        """Promote queued tasks whenever capacity or watermark permits."""
+        if not self._pending:
+            return
+        now_ms = self._clock.now_ms()
+
+        # First shed infeasible or expired waiters
+        still_waiting: list[_PendingEntry] = []
+        for entry in self._pending:
+            if entry.future.done():
+                continue
+            if self._is_slo_infeasible(entry.meta, entry.working_set, now_ms):
+                entry.last_reason = "slo_infeasible"
+                entry.future.set_result(False)
+                self._clock.bump()
+                continue
+            if now_ms - entry.enqueue_ts_ms >= self._max_queue_wait_ms:
+                entry.last_reason = "queue_timeout"
+                entry.future.set_result(False)
+                self._clock.bump()
+                continue
+            still_waiting.append(entry)
+        self._pending = still_waiting
+
+        # Sort descending by priority score; allow short tool-wait backfill tasks to skip
+        # past an un-admittable head task provided the head has waited < 4000ms.
+        ranked = sorted(
+            self._pending,
+            key=lambda e: self._score_pending_entry(e, now_ms),
+            reverse=True,
+        )
+        remaining: list[_PendingEntry] = []
+        top_blocked_waited_ms: float | None = None
+
+        for candidate in ranked:
+            if top_blocked_waited_ms is not None and top_blocked_waited_ms >= 4000.0:
+                remaining.append(candidate)
+                continue
+
+            if not self._can_admit_new_task(
+                candidate.working_set, snapshots, meta=candidate.meta
+            ):
+                if top_blocked_waited_ms is None:
+                    top_blocked_waited_ms = max(0.0, now_ms - candidate.enqueue_ts_ms)
+                remaining.append(candidate)
+                continue
+
+            if top_blocked_waited_ms is not None and not self._is_backfill_eligible(
+                candidate.meta, candidate.working_set
+            ):
+                remaining.append(candidate)
+                continue
+
+            self._provisional_blocks += candidate.working_set.predicted_peak_blocks
+            candidate.counted_in_provisional = True
+            self._record_tenant_cost(
+                candidate.meta.tenant_id, candidate.working_set.predicted_peak_blocks
+            )
+            if not candidate.future.done():
+                candidate.future.set_result(True)
+                self._clock.bump()
+
+        self._pending = remaining
+
+    def on_telemetry_update(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        """AIMD watermark feedback loop driven by backend preemption & KV pressure signals."""
+        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not healthy:
+            return
+
+        new_preemption = False
+        for s in healthy:
+            prev = self._prev_preemption_totals.get(s.backend_id, 0)
+            if s.preemption_count_total > prev:
+                new_preemption = True
+            self._prev_preemption_totals[s.backend_id] = s.preemption_count_total
+
+        pressure_hit = new_preemption or any(s.kv_usage_ratio > 0.94 for s in healthy)
+        if pressure_hit:
+            self._alpha = max(self._alpha_min, self._alpha * 0.92)
+            self._clean_polls = 0
+        else:
+            avg_kv = sum(s.kv_usage_ratio for s in healthy) / len(healthy)
+            if avg_kv < 0.84:
+                self._clean_polls += 1
+                if self._clean_polls >= self._recovery_polls:
+                    self._alpha = min(self._alpha_max, self._alpha + 0.03)
+                    self._clean_polls = 0
+            else:
+                self._clean_polls = 0
+
+        ADMISSION_WATERMARK_ALPHA.set(self._alpha)
+        self.try_drain_pending(snapshots)
+
+    def on_task_released(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        self.try_drain_pending(snapshots)
+
+    def on_request_dispatched(self, meta: InferenceRequestMeta, backend_id: str) -> None:
+        return
+
+    def on_request_finished(
+        self,
+        meta: InferenceRequestMeta,
+        backend_id: str,
+        outcome: RequestOutcome,
+        is_terminal_node: bool = False,
+    ) -> None:
+        return
+
+
+@dataclass(slots=True)
+class _ThunderSessionState:
+    session_id: str
+    pod_id: str
+    status: str = "admitted"  # "admitted" | "paused"
+    working_set_blocks: int = 0
+    active_requests: int = 0
+    last_active_ms: float = 0.0
+    active_req_blocks: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass(slots=True)
+class _ThunderPendingEntry:
+    meta: InferenceRequestMeta
+    pod_id: str
+    needed_blocks: int
+    tier: int  # 2 = paused, 1 = new
+    enqueue_ts_ms: float
+    future: asyncio.Future[bool]
+    counted_in_provisional: bool = False
+
+
+class ThunderAgentSessionController:
+    """ faithful baseline modeling llm-d/llm-d-router#3076 (ThunderAgent).
+
+    Implements session-level KV working-set gating per origin pod with
+    priority tiers (admitted > paused > new), fixed idle grace period, and
+    force-admit timeout fallback — without DAG fan-out prediction, barrier
+    criticality, or tool-wait short-task backfill.
+    """
+
+    def __init__(
+        self,
+        clock: Clock | None = None,
+        block_size: int = 16,
+        usable_capacity_ratio: float = 0.92,
+        idle_grace_ms: float = 30_000.0,
+        force_admit_timeout_ms: float = 12_000.0,
+        max_queue_size: int = 256,
+        origin_router: ThunderAgentOriginRouter | None = None,
+    ) -> None:
+        self._clock: Clock = clock or RealClock()
+        self._block_size = block_size
+        self._usable_capacity_ratio = usable_capacity_ratio
+        self._idle_grace_ms = idle_grace_ms
+        self._force_admit_timeout_ms = force_admit_timeout_ms
+        self._max_queue_size = max_queue_size
+        self._origin_router = origin_router
+
+        self._sessions: dict[str, _ThunderSessionState] = {}
+        self._pending: list[_ThunderPendingEntry] = []
+        self._provisional_by_pod: dict[str, int] = {}
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    def _tokens_to_blocks(self, tokens: int) -> int:
+        return max(1, math.ceil(tokens / self._block_size))
+
+    def _req_blocks(self, meta: InferenceRequestMeta) -> int:
+        return self._tokens_to_blocks(meta.prompt_token_count + meta.max_output_tokens)
+
+    def _resolve_pod_snapshot(
+        self, session_id: str, snapshots: Sequence[BackendSnapshot]
+    ) -> BackendSnapshot | None:
+        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not healthy:
+            return None
+        by_id = {s.backend_id: s for s in healthy}
+        if self._origin_router is not None:
+            pod_id = self._origin_router.peek_origin(session_id, healthy)
+            return by_id.get(pod_id, healthy[0])
+        sess = self._sessions.get(session_id)
+        if sess is not None and sess.pod_id in by_id:
+            return by_id[sess.pod_id]
+        return min(
+            healthy,
+            key=lambda s: (s.kv_usage_ratio, s.running_requests + s.waiting_requests, s.backend_id),
+        )
+
+    def _pod_committed_blocks(
+        self, pod: BackendSnapshot, exclude_session: str | None = None
+    ) -> int:
+        admitted_ledger = sum(
+            s.working_set_blocks
+            for s in self._sessions.values()
+            if s.pod_id == pod.backend_id
+            and s.status == "admitted"
+            and s.session_id != exclude_session
+        )
+        provisional = self._provisional_by_pod.get(pod.backend_id, 0)
+        return max(pod.used_kv_blocks, admitted_ledger) + provisional
+
+    def _can_fit_on_pod(
+        self,
+        pod: BackendSnapshot,
+        needed_blocks: int,
+        session_id: str,
+        now_ms: float,
+    ) -> bool:
+        usable_cap = int(self._usable_capacity_ratio * pod.total_kv_blocks)
+        has_admitted = any(
+            s.pod_id == pod.backend_id
+            and s.status == "admitted"
+            and s.session_id != session_id
+            for s in self._sessions.values()
+        )
+        if (
+            not has_admitted
+            and self._provisional_by_pod.get(pod.backend_id, 0) == 0
+            and needed_blocks <= pod.total_kv_blocks
+        ):
+            return True
+
+        used = self._pod_committed_blocks(pod, exclude_session=session_id)
+        if used + needed_blocks <= usable_cap:
+            return True
+
+        # Only sessions idle past fixed idle_grace_ms may be paused to reclaim room
+        evictable = sorted(
+            (
+                s
+                for s in self._sessions.values()
+                if s.pod_id == pod.backend_id
+                and s.status == "admitted"
+                and s.active_requests == 0
+                and s.session_id != session_id
+                and (now_ms - s.last_active_ms) >= self._idle_grace_ms
+            ),
+            key=lambda s: s.last_active_ms,
+        )
+        for victim in evictable:
+            victim.status = "paused"
+            used = self._pod_committed_blocks(pod, exclude_session=session_id)
+            if used + needed_blocks <= usable_cap:
+                return True
+        return False
+
+    def _activate_session(
+        self, session_id: str, pod_id: str, needed_blocks: int, now_ms: float
+    ) -> None:
+        sess = self._sessions.get(session_id)
+        if sess is None:
+            self._sessions[session_id] = _ThunderSessionState(
+                session_id=session_id,
+                pod_id=pod_id,
+                status="admitted",
+                working_set_blocks=needed_blocks,
+                last_active_ms=now_ms,
+            )
+        else:
+            sess.pod_id = pod_id
+            sess.status = "admitted"
+            sess.working_set_blocks = max(sess.working_set_blocks, needed_blocks)
+            sess.last_active_ms = now_ms
+
+    async def admit_or_wait(
+        self,
+        meta: InferenceRequestMeta,
+        working_set: TaskWorkingSet,
+        snapshots: Sequence[BackendSnapshot],
+    ) -> bool:
+        del working_set  # ThunderAgent gate operates purely at session ledger level
+        now_ms = self._clock.now_ms()
+        pod = self._resolve_pod_snapshot(meta.session_id, snapshots)
+        if pod is None:
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
+            ).inc()
+            return False
+
+        needed_blocks = self._req_blocks(meta)
+        sess = self._sessions.get(meta.session_id)
+
+        # Tier 3: admitted continuation turns proceed directly on their origin pod
+        if sess is not None and sess.status == "admitted":
+            sess.pod_id = pod.backend_id
+            sess.working_set_blocks = max(sess.working_set_blocks, needed_blocks)
+            sess.last_active_ms = now_ms
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id,
+                decision="admit",
+                reason="thunder_admitted_continuation",
+            ).inc()
+            return True
+
+        tier = 2 if (sess is not None and sess.status == "paused") else 1
+        same_pod_waiting = any(
+            e.pod_id == pod.backend_id and e.tier >= tier for e in self._pending
+        )
+        if not same_pod_waiting and self._can_fit_on_pod(
+            pod, needed_blocks, meta.session_id, now_ms
+        ):
+            self._activate_session(meta.session_id, pod.backend_id, needed_blocks, now_ms)
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="admit", reason="thunder_immediate"
+            ).inc()
+            return True
+
+        if len(self._pending) >= self._max_queue_size:
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="queue_full"
+            ).inc()
+            return False
+
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[bool] = loop.create_future()
+        entry = _ThunderPendingEntry(
+            meta=meta,
+            pod_id=pod.backend_id,
+            needed_blocks=needed_blocks,
+            tier=tier,
+            enqueue_ts_ms=now_ms,
+            future=fut,
+        )
+        self._pending.append(entry)
+        self._clock.bump()
+
+        timeout_task: asyncio.Task[None] = asyncio.create_task(
+            self._clock.sleep_ms(self._force_admit_timeout_ms)
+        )
+        waiters: set[asyncio.Future[Any]] = {fut, timeout_task}
+        try:
+            done, _ = await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
+            if fut in done:
+                admitted = fut.result()
+                reason = "thunder_queued" if admitted else "no_healthy_backend"
+                ADMISSIONS_TOTAL.labels(
+                    tenant_id=meta.tenant_id,
+                    decision="admit" if admitted else "reject",
+                    reason=reason,
+                ).inc()
+                return admitted
+
+            # Force-admit after force_admit_timeout_ms to prevent permanent session starvation
+            if entry in self._pending:
+                self._pending.remove(entry)
+            if not fut.done():
+                fut.cancel()
+            self._activate_session(
+                meta.session_id, pod.backend_id, needed_blocks, self._clock.now_ms()
+            )
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="admit", reason="thunder_force_admit"
+            ).inc()
+            return True
+        finally:
+            if entry.counted_in_provisional:
+                cur_prov = self._provisional_by_pod.get(entry.pod_id, 0)
+                self._provisional_by_pod[entry.pod_id] = max(0, cur_prov - entry.needed_blocks)
+                entry.counted_in_provisional = False
+            if not timeout_task.done():
+                timeout_task.cancel()
+            if entry in self._pending:
+                self._pending.remove(entry)
+
+    def try_drain_pending(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        if not self._pending:
+            return
+        now_ms = self._clock.now_ms()
+        pod_map = {
+            s.backend_id: s for s in snapshots if s.health != BackendHealth.UNHEALTHY
+        }
+        if not pod_map:
+            for entry in self._pending:
+                if not entry.future.done():
+                    entry.future.set_result(False)
+                    self._clock.bump()
+            self._pending.clear()
+            return
+
+        # Strict per-pod head-of-line order preserving paused (tier=2) > new (tier=1), FIFO ties
+        ordered = sorted(
+            (e for e in self._pending if not e.future.done()),
+            key=lambda e: (-e.tier, e.enqueue_ts_ms),
+        )
+        blocked_pods: set[str] = set()
+        remaining: list[_ThunderPendingEntry] = []
+
+        for entry in ordered:
+            pod = pod_map.get(entry.pod_id)
+            if pod is None:
+                resolved = self._resolve_pod_snapshot(entry.meta.session_id, snapshots)
+                if resolved is None:
+                    if not entry.future.done():
+                        entry.future.set_result(False)
+                        self._clock.bump()
+                    continue
+                entry.pod_id = resolved.backend_id
+                pod = resolved
+
+            if entry.pod_id in blocked_pods:
+                remaining.append(entry)
+                continue
+
+            if self._can_fit_on_pod(pod, entry.needed_blocks, entry.meta.session_id, now_ms):
+                self._activate_session(
+                    entry.meta.session_id, entry.pod_id, entry.needed_blocks, now_ms
+                )
+                self._provisional_by_pod[entry.pod_id] = (
+                    self._provisional_by_pod.get(entry.pod_id, 0) + entry.needed_blocks
+                )
+                entry.counted_in_provisional = True
+                if not entry.future.done():
+                    entry.future.set_result(True)
+                    self._clock.bump()
+            else:
+                blocked_pods.add(entry.pod_id)
+                remaining.append(entry)
+
+        self._pending = remaining
+
+    def on_telemetry_update(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        self.try_drain_pending(snapshots)
+
+    def on_task_released(self, snapshots: Sequence[BackendSnapshot]) -> None:
+        self.try_drain_pending(snapshots)
+
+    def on_request_dispatched(self, meta: InferenceRequestMeta, backend_id: str) -> None:
+        now_ms = self._clock.now_ms()
+        req_blocks = self._req_blocks(meta)
+        sess = self._sessions.get(meta.session_id)
+        if sess is None:
+            sess = _ThunderSessionState(
+                session_id=meta.session_id,
+                pod_id=backend_id,
+                status="admitted",
+                working_set_blocks=req_blocks,
+                last_active_ms=now_ms,
+            )
+            self._sessions[meta.session_id] = sess
+        sess.pod_id = backend_id
+        sess.status = "admitted"
+        sess.active_requests += 1
+        sess.last_active_ms = now_ms
+        sess.active_req_blocks[meta.request_id] = req_blocks
+        sess.working_set_blocks = max(
+            sess.working_set_blocks, sum(sess.active_req_blocks.values())
+        )
+
+    def on_request_finished(
+        self,
+        meta: InferenceRequestMeta,
+        backend_id: str,
+        outcome: RequestOutcome,
+        is_terminal_node: bool = False,
+    ) -> None:
+        del backend_id
+        sess = self._sessions.get(meta.session_id)
+        if sess is None:
+            return
+        sess.active_requests = max(0, sess.active_requests - 1)
+        sess.active_req_blocks.pop(meta.request_id, None)
+        sess.last_active_ms = self._clock.now_ms()
+        obs_blocks = self._tokens_to_blocks(outcome.prompt_tokens + outcome.output_tokens)
+        if sess.active_requests == 0:
+            if is_terminal_node:
+                del self._sessions[meta.session_id]
+            else:
+                sess.working_set_blocks = obs_blocks
+        else:
+            sess.working_set_blocks = max(
+                obs_blocks, sum(sess.active_req_blocks.values())
+            )
+

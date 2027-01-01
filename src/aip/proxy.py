@@ -1,0 +1,290 @@
+import uuid
+from collections.abc import AsyncIterator
+from typing import Any
+
+import httpx
+import orjson
+from fastapi import APIRouter, HTTPException, Request, Response
+from fastapi.responses import StreamingResponse
+
+from aip.clock import Clock
+from aip.collector import SessionInferrer
+from aip.graph import compute_chained_text_block_hashes
+from aip.interfaces import BackendRequest
+from aip.models import InferenceRequestMeta, NodeRole, RequestOutcome
+from aip.scheduler import PilotSchedulerService
+
+
+def _extract_prompt_text(payload: dict[str, Any]) -> str:
+    messages = payload.get("messages")
+    if isinstance(messages, list):
+        parts: list[str] = []
+        for msg in messages:
+            if isinstance(msg, dict):
+                role = str(msg.get("role", ""))
+                content = msg.get("content", "")
+                if isinstance(content, str):
+                    parts.append(f"{role}:{content}")
+                elif isinstance(content, list):
+                    for item in content:
+                        if isinstance(item, dict) and item.get("type") == "text":
+                            parts.append(f"{role}:{item.get('text', '')}")
+                tool_calls = msg.get("tool_calls")
+                if tool_calls:
+                    parts.append(orjson.dumps(tool_calls).decode("utf-8"))
+        return "\n".join(parts)
+    prompt = payload.get("prompt", "")
+    return prompt if isinstance(prompt, str) else ""
+
+
+def _parse_role(raw: str | None) -> NodeRole:
+    if not raw:
+        return NodeRole.SINGLE
+    try:
+        return NodeRole(raw.lower())
+    except ValueError:
+        return NodeRole.SINGLE
+
+
+def build_openai_proxy_router(
+    scheduler: PilotSchedulerService,
+    clock: Clock,
+    inferrer: SessionInferrer,
+) -> APIRouter:
+    """Create FastAPI router implementing OpenAI-compatible /v1/chat/completions."""
+    router = APIRouter()
+
+    @router.post("/v1/chat/completions")
+    async def chat_completions(request: Request) -> Response:
+        raw_body = await request.body()
+        try:
+            payload = orjson.loads(raw_body)
+        except orjson.JSONDecodeError as exc:
+            raise HTTPException(status_code=400, detail="Invalid JSON request body") from exc
+
+        if not isinstance(payload, dict):
+            raise HTTPException(status_code=400, detail="Request body must be a JSON object")
+
+        # OpenAI SDK sends extra_body keys merged at top level, while raw curl may nest extra_body
+        extra_body = payload.get("extra_body")
+        nested_meta = extra_body.get("agent_meta") if isinstance(extra_body, dict) else None
+        top_meta = payload.get("agent_meta")
+        raw_agent_meta = top_meta if isinstance(top_meta, dict) else nested_meta
+        agent_meta: dict[str, Any] = (
+            raw_agent_meta if isinstance(raw_agent_meta, dict) else {}
+        )
+
+        # Strip AIP-private metadata fields before forwarding to strict OpenAI servers (e.g. vLLM)
+        if "agent_meta" in payload or "extra_body" in payload:
+            clean_payload = {
+                k: v for k, v in payload.items() if k not in ("agent_meta", "extra_body")
+            }
+            forward_body = orjson.dumps(clean_payload)
+        else:
+            forward_body = raw_body
+
+        headers = request.headers
+        tenant_id = str(
+            headers.get("x-aip-tenant-id") or agent_meta.get("tenant_id") or "default"
+        )
+        prompt_text = _extract_prompt_text(payload)
+        approx_tokens = max(1, len(prompt_text) // 4)
+        max_output_tokens = int(
+            payload.get("max_tokens") or payload.get("max_completion_tokens") or 256
+        )
+        stream = bool(payload.get("stream", False))
+
+        explicit_session = headers.get("x-aip-session-id") or agent_meta.get("session_id")
+        if explicit_session:
+            session_id = str(explicit_session)
+            prefix_hashes = compute_chained_text_block_hashes(prompt_text)
+        else:
+            client_key = headers.get("authorization") or headers.get("user-agent") or "anon"
+            session_id, _, prefix_hashes, _ = inferrer.infer(
+                tenant_id=tenant_id,
+                client_key=client_key,
+                prompt_text=prompt_text,
+            )
+
+        request_id = str(headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}")
+        task_id = str(headers.get("x-aip-task-id") or agent_meta.get("task_id") or session_id)
+        node_id = str(headers.get("x-aip-node-id") or agent_meta.get("node_id") or request_id)
+        raw_parents = headers.get("x-aip-parent-ids") or agent_meta.get("parent_node_ids") or []
+        parent_ids = (
+            [p.strip() for p in raw_parents.split(",") if p.strip()]
+            if isinstance(raw_parents, str)
+            else [str(p) for p in raw_parents]
+        )
+        role = _parse_role(headers.get("x-aip-role") or agent_meta.get("node_role"))
+        priority_class = str(
+            headers.get("x-aip-priority") or agent_meta.get("priority_class") or "standard"
+        )
+        expected_fanout = int(agent_meta.get("expected_fanout") or 0)
+        raw_slo = headers.get("x-aip-task-slo-ms") or agent_meta.get("task_slo_ms")
+        now_ms = clock.now_ms()
+        deadline_ms = now_ms + float(raw_slo) if raw_slo is not None else None
+        is_terminal = str(
+            headers.get("x-aip-task-final") or agent_meta.get("is_final_node") or ""
+        ).lower() in ("1", "true", "yes")
+
+        meta = InferenceRequestMeta(
+            request_id=request_id,
+            tenant_id=tenant_id,
+            session_id=session_id,
+            task_id=task_id,
+            node_id=node_id,
+            parent_node_ids=parent_ids,
+            node_role=role,
+            priority_class=priority_class,
+            prompt_token_count=approx_tokens,
+            max_output_tokens=max_output_tokens,
+            prefix_block_hashes=prefix_hashes,
+            arrival_ts_ms=now_ms,
+            task_deadline_ts_ms=deadline_ms,
+            expected_fanout=expected_fanout,
+        )
+
+        decision = await scheduler.acquire_schedule(meta)
+        if not decision.admitted or decision.lease is None:
+            reason = decision.reject_reason or "overloaded"
+            raise HTTPException(
+                status_code=429,
+                detail=f"Request rejected by AgentInferencePilot admission controller: {reason}",
+                headers={"X-AIP-Reject-Reason": reason},
+            )
+
+        lease = decision.lease
+        backend = scheduler.backends[lease.backend_id]
+        backend_req = BackendRequest(
+            request_id=request_id,
+            raw_body=forward_body,
+            prompt_tokens=approx_tokens,
+            max_output_tokens=max_output_tokens,
+            prefix_block_hashes=prefix_hashes,
+            stream=stream,
+        )
+
+        if stream:
+            async def sse_generator() -> AsyncIterator[bytes]:
+                first_token_ms: float | None = None
+                cached_tokens = 0
+                generated = 0
+                preempted = 0
+                recomputed = 0
+                saw_done = False
+                success = True
+                err_msg: str | None = None
+                try:
+                    async for chunk in backend.generate_stream(backend_req):
+                        if chunk.is_first_token and first_token_ms is None:
+                            first_token_ms = clock.now_ms()
+                        cached_tokens = max(cached_tokens, chunk.cached_prefix_tokens)
+                        generated = max(generated, chunk.generated_tokens)
+                        preempted = max(preempted, chunk.preempted_count)
+                        recomputed = max(recomputed, chunk.recomputed_tokens)
+                        if chunk.is_finished and chunk.raw_bytes.startswith(b"data: [DONE]"):
+                            saw_done = True
+                        yield chunk.raw_bytes
+                    if not saw_done:
+                        yield b"data: [DONE]\n\n"
+                except Exception as exc:
+                    success = False
+                    err_msg = str(exc)
+                    raise
+                finally:
+                    end_ms = clock.now_ms()
+                    ttft = (
+                        max(0.0, first_token_ms - now_ms)
+                        if first_token_ms is not None
+                        else max(0.0, end_ms - now_ms)
+                    )
+                    tpot = (
+                        max(0.0, (end_ms - first_token_ms) / max(1, generated - 1))
+                        if first_token_ms is not None and generated > 1
+                        else 0.0
+                    )
+                    outcome = RequestOutcome(
+                        request_id=request_id,
+                        backend_id=lease.backend_id,
+                        success=success,
+                        prompt_tokens=approx_tokens,
+                        cached_prefix_tokens=cached_tokens,
+                        output_tokens=generated,
+                        ttft_ms=ttft,
+                        tpot_ms=tpot,
+                        e2e_latency_ms=max(0.0, end_ms - now_ms),
+                        preempted_count=preempted,
+                        recomputed_tokens=recomputed,
+                        error_message=err_msg,
+                    )
+                    await scheduler.release_schedule(
+                        lease, outcome, is_terminal_node=is_terminal
+                    )
+
+            return StreamingResponse(
+                sse_generator(),
+                media_type="text/event-stream",
+                headers={
+                    "X-AIP-Backend-Id": lease.backend_id,
+                    "X-AIP-Task-Id": task_id,
+                    "X-AIP-Session-Id": session_id,
+                },
+            )
+
+        # Non-streaming OpenAI chat completion pass-through
+        prompt_tokens_actual = approx_tokens
+        cached_tokens = 0
+        generated = 0
+        preempted = 0
+        recomputed = 0
+        success = True
+        err_msg: str | None = None
+        try:
+            completion = await backend.complete(backend_req)
+            prompt_tokens_actual = completion.prompt_tokens or approx_tokens
+            cached_tokens = completion.cached_prefix_tokens
+            generated = completion.generated_tokens
+            preempted = completion.preempted_count
+            recomputed = completion.recomputed_tokens
+            resp_bytes = completion.raw_bytes
+        except httpx.HTTPStatusError as exc:
+            success = False
+            err_msg = exc.response.text or str(exc)
+            raise HTTPException(
+                status_code=exc.response.status_code, detail=err_msg
+            ) from exc
+        except Exception as exc:
+            success = False
+            err_msg = str(exc)
+            raise HTTPException(status_code=502, detail=err_msg) from exc
+        finally:
+            end_ms = clock.now_ms()
+            e2e = max(0.0, end_ms - now_ms)
+            tpot = (e2e / generated) if generated > 0 else 0.0
+            outcome = RequestOutcome(
+                request_id=request_id,
+                backend_id=lease.backend_id,
+                success=success,
+                prompt_tokens=prompt_tokens_actual,
+                cached_prefix_tokens=cached_tokens,
+                output_tokens=generated,
+                ttft_ms=e2e,
+                tpot_ms=tpot,
+                e2e_latency_ms=e2e,
+                preempted_count=preempted,
+                recomputed_tokens=recomputed,
+                error_message=err_msg,
+            )
+            await scheduler.release_schedule(lease, outcome, is_terminal_node=is_terminal)
+
+        return Response(
+            content=resp_bytes,
+            media_type="application/json",
+            headers={
+                "X-AIP-Backend-Id": lease.backend_id,
+                "X-AIP-Task-Id": task_id,
+                "X-AIP-Session-Id": session_id,
+            },
+        )
+
+    return router

@@ -1,0 +1,7 @@
+host: "0.0.0.0"
+port: 8080
+policy: "task_aware_full"
+admission_mode: "strict_slo"
+backend_type: "sim"
+kv_block_size_tokens: 16
+telemetry_poll_interval_ms: 200
