@@ -325,13 +325,28 @@ class DAGTracker:
                     if s.expected_tool_ready_ts_ms is not None
                     else 0.0
                 )
-                weight = 0.45 if rem_ms >= 400.0 else 1.0
+                if rem_ms <= 300.0:
+                    weight = 1.0
+                else:
+                    decay_frac = min(1.0, (rem_ms - 300.0) / 1200.0)
+                    weight = max(0.15, 1.0 - 0.85 * decay_frac)
                 total += weight * s.predicted_peak_blocks
         return int(total)
 
     def get_inflight_predicted_blocks(self) -> int:
         """Total predicted KV working-set blocks across all admitted active/waiting tasks."""
         return self.get_effective_inflight_blocks(for_short_backfill=False)
+
+    def get_tenant_inflight_blocks(self, tenant_id: str) -> int:
+        """Predicted KV blocks currently held by admitted active/waiting tasks of one tenant."""
+        self._evict_expired()
+        return sum(
+            s.predicted_peak_blocks
+            for s in self._tasks.values()
+            if s.admitted
+            and s.tenant_id == tenant_id
+            and s.status in (TaskStatus.RUNNING_LLM, TaskStatus.WAITING_TOOL, TaskStatus.READY)
+        )
 
     def get_inflight_task_count(self, tenant_id: str | None = None) -> int:
         self._evict_expired()

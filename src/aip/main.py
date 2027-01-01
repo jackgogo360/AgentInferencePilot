@@ -45,6 +45,7 @@ def create_app(
     settings: AIPSettings | None = None,
     backends: Mapping[str, InferenceBackend] | None = None,
     clock: Clock | None = None,
+    tokenizer_fn: Any = None,
 ) -> FastAPI:
     """Create the AgentInferencePilot FastAPI application."""
     cfg = settings or AIPSettings()
@@ -54,7 +55,11 @@ def create_app(
     )
 
     trace_collector = InMemoryTraceCollector()
-    inferrer = SessionInferrer(clock=clk)
+    inferrer = SessionInferrer(
+        clock=clk,
+        block_size=cfg.kv_block_size_tokens,
+        tokenizer_fn=tokenizer_fn,
+    )
     scheduler: PilotSchedulerService = build_scheduler_for_policy(
         policy_kind=cfg.policy,
         backends=backend_map,
@@ -86,7 +91,9 @@ def create_app(
     app.state.scheduler = scheduler
     app.state.trace_collector = trace_collector
 
-    app.include_router(build_openai_proxy_router(scheduler, clk, inferrer))
+    app.include_router(
+        build_openai_proxy_router(scheduler, clk, inferrer, tokenizer_fn=tokenizer_fn)
+    )
 
     @app.get("/healthz")
     async def healthz() -> dict[str, Any]:

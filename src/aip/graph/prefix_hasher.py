@@ -1,11 +1,12 @@
 import struct
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 
 import xxhash
 
 _INIT_HASH: bytes = b"\x00" * 8
 _PACK_U64 = struct.Struct("<Q").pack
 _PACK_I64 = struct.Struct("<q").pack
+TokenizeFn = Callable[[str], Sequence[int]]
 
 
 def compute_chained_token_block_hashes(
@@ -64,6 +65,24 @@ def compute_chained_text_block_hashes(
         hashes.append(val)
         prev_digest = _PACK_U64(val)
     return hashes
+
+
+def compute_prefix_hashes_for_text(
+    text: str,
+    block_size: int = 16,
+    approx_chars_per_block: int | None = None,
+    tokenizer_fn: TokenizeFn | None = None,
+) -> list[int]:
+    """Compute prefix block hashes via exact tokenizer IDs or byte-block fallback."""
+    if block_size <= 0:
+        raise ValueError("block_size must be positive")
+    if tokenizer_fn is not None:
+        token_ids = tokenizer_fn(text)
+        return compute_chained_token_block_hashes(token_ids, block_size=block_size)
+    chars_per_block = (
+        approx_chars_per_block if approx_chars_per_block is not None else max(1, 4 * block_size)
+    )
+    return compute_chained_text_block_hashes(text, approx_chars_per_block=chars_per_block)
 
 
 def compute_synthetic_prefix_hashes(

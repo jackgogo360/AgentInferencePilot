@@ -5,10 +5,11 @@ from aip.admission.controller import (
     TaskAwareAdmissionController,
     ThunderAgentSessionController,
 )
-from aip.admission.dispatch_gate import BackendDispatchGate
+from aip.admission.dispatch_gate import BackendDispatchGate, BackendUnavailableError
 
 __all__ = [
     "BackendDispatchGate",
+    "BackendUnavailableError",
     "PassthroughAdmissionController",
     "TaskAwareAdmissionController",
     "ThunderAgentSessionController",

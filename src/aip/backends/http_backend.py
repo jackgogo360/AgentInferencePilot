@@ -8,7 +8,10 @@ import orjson
 from aip.interfaces import BackendCompletion, BackendRequest, StreamChunk
 from aip.models import BackendHealth, BackendSnapshot
 
-_METRIC_LINE_RE = re.compile(r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{[^}]*\})?\s+([0-9eE.+_-]+)$")
+_METRIC_LINE_RE = re.compile(
+    r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([0-9eE.+_-]+)$"
+)
+_NUM_GPU_BLOCKS_LABEL_RE = re.compile(r'num_(?:gpu_blocks|blocks_gpu)="(\d+)"')
 
 
 class HttpOpenAIBackend:
@@ -164,6 +167,7 @@ class HttpOpenAIBackend:
             )
 
         kv_ratio = 0.0
+        total_blocks = self._default_total_kv_blocks
         running = 0
         waiting = 0
         preemptions = 0
@@ -176,10 +180,20 @@ class HttpOpenAIBackend:
             match = _METRIC_LINE_RE.match(line.strip())
             if not match:
                 continue
-            name, raw_val = match.groups()
+            name, labels, raw_val = match.groups()
             val = float(raw_val)
             if name in ("vllm:gpu_cache_usage_perc", "vllm:kv_cache_usage_perc"):
                 kv_ratio = max(0.0, min(1.0, val))
+            elif name in ("vllm:num_blocks_gpu", "vllm:num_gpu_blocks") and val > 0:
+                total_blocks = int(val)
+                self._default_total_kv_blocks = total_blocks
+            elif name == "vllm:cache_config_info" and labels:
+                blk_match = _NUM_GPU_BLOCKS_LABEL_RE.search(labels)
+                if blk_match:
+                    parsed_blocks = int(blk_match.group(1))
+                    if parsed_blocks > 0:
+                        total_blocks = parsed_blocks
+                        self._default_total_kv_blocks = total_blocks
             elif name == "vllm:num_requests_running":
                 running = int(val)
             elif name == "vllm:num_requests_waiting":
@@ -196,12 +210,12 @@ class HttpOpenAIBackend:
         delta_preemptions = max(0, preemptions - self._last_preemption_total)
         self._last_preemption_total = preemptions
         self._last_poll_s = now_s
-        used_blocks = int(kv_ratio * self._default_total_kv_blocks)
+        used_blocks = int(kv_ratio * total_blocks)
 
         return BackendSnapshot(
             backend_id=self.backend_id,
             health=BackendHealth.HEALTHY,
-            total_kv_blocks=self._default_total_kv_blocks,
+            total_kv_blocks=total_blocks,
             used_kv_blocks=used_blocks,
             running_requests=running,
             waiting_requests=waiting,

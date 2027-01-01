@@ -58,3 +58,7 @@ class AIPSettings(BaseSettings):
     telemetry_poll_interval_ms: int = Field(default=200, ge=20)
     max_backend_inflight: int = Field(default=8, ge=1)
     enable_tool_wait_backfill: bool = True
+    slo_reject_grace_ratio: float = Field(default=1.08, ge=1.0, le=1.5)
+    dispatch_reroute_wait_ms: float = Field(default=350.0, ge=0.0)
+    tenant_cost_half_life_ms: float = Field(default=30_000.0, gt=0.0)
+    max_tenant_kv_share: float = Field(default=0.75, gt=0.1, le=1.0)
