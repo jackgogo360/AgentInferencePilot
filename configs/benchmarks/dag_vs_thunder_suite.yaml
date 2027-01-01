@@ -1,0 +1,32 @@
+experiment_name: dag_vs_thunder_suite
+seeds: [42, 43, 44, 45, 46]
+workloads:
+  - multi_agent_fanout
+  - asymmetric_dag_toolwait
+  - mixed_multitenant
+policies:
+  - round_robin
+  - shortest_queue
+  - cache_aware_only
+  - thunder_agent_session
+  - task_aware_full
+admission_mode: strict_slo
+max_backend_inflight: 8
+enable_tool_wait_backfill: true
+fanout_cap_per_backend: 2
+cluster:
+  num_backends: 2
+  total_kv_blocks_per_backend: 512
+  block_size: 16
+  max_num_seqs: 24
+  prefill_tokens_per_sec: 20000.0
+  decode_base_step_ms: 4.0
+  decode_batch_coeff_ms: 0.25
+  decode_kv_coeff_ms: 0.0025
+tenant_weights:
+  tenant-interactive: 3.0
+  tenant-batch: 1.0
+  tenant-swarm: 1.0
+output:
+  markdown_path: outputs/dag_vs_thunder_report.md
+  json_path: outputs/dag_vs_thunder_report.json

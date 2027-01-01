@@ -1,0 +1,60 @@
+from enum import StrEnum
+
+from pydantic import Field
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class AdmissionMode(StrEnum):
+    """Overload handling mode in the admission controller."""
+
+    STRICT_SLO = "strict_slo"
+    BEST_EFFORT = "best_effort"
+
+
+class PolicyKind(StrEnum):
+    """Supported end-to-end scheduling policy presets."""
+
+    ROUND_ROBIN = "round_robin"
+    SHORTEST_QUEUE = "shortest_queue"
+    CACHE_AWARE_ONLY = "cache_aware_only"
+    THUNDER_AGENT_SESSION = "thunder_agent_session"
+    TASK_AWARE_FULL = "task_aware_full"
+
+
+class BackendKind(StrEnum):
+    """Supported inference backend transport types."""
+
+    DES_SIM = "sim"
+    HTTP_OPENAI = "http"
+
+
+class AIPSettings(BaseSettings):
+    """Runtime configuration for AgentInferencePilot control and data planes."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="AIP_",
+        env_file=".env",
+        extra="ignore",
+    )
+
+    host: str = "0.0.0.0"
+    port: int = 8080
+    policy: PolicyKind = PolicyKind.TASK_AWARE_FULL
+    admission_mode: AdmissionMode = AdmissionMode.STRICT_SLO
+    backend_type: BackendKind = BackendKind.DES_SIM
+    backend_urls: list[str] = Field(
+        default_factory=lambda: ["http://127.0.0.1:8101", "http://127.0.0.1:8102"]
+    )
+    default_backend_kv_blocks: int = Field(default=1024, ge=16)
+    served_model_name: str = "Qwen/Qwen3-0.6B"
+
+    # KV cache block alignment (matches vLLM default 16 tokens/block)
+    kv_block_size_tokens: int = Field(default=16, ge=1)
+
+    # Cardea-inspired AIMD KV watermark bounds
+    kv_watermark_init: float = Field(default=0.88, gt=0.1, le=0.98)
+    kv_watermark_min: float = Field(default=0.68, gt=0.1, le=0.95)
+    kv_watermark_max: float = Field(default=0.94, gt=0.1, le=0.99)
+    telemetry_poll_interval_ms: int = Field(default=200, ge=20)
+    max_backend_inflight: int = Field(default=8, ge=1)
+    enable_tool_wait_backfill: bool = True

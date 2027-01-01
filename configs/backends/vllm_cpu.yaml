@@ -1,0 +1,12 @@
+host: "0.0.0.0"
+port: 8080
+policy: "task_aware_full"
+admission_mode: "strict_slo"
+backend_type: "http"
+backend_urls:
+  - "http://127.0.0.1:8101"
+  - "http://127.0.0.1:8102"
+default_backend_kv_blocks: 1024
+served_model_name: "Qwen/Qwen3-0.6B"
+kv_block_size_tokens: 32
+telemetry_poll_interval_ms: 200
