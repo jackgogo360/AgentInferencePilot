@@ -7,6 +7,7 @@ from math import ceil
 import orjson
 
 from aip.clock import Clock, RealClock
+from aip.collector.kv_events import KVBlockEvent, KVEventKind
 from aip.interfaces import BackendCompletion, BackendRequest, StreamChunk
 from aip.models import BackendHealth, BackendSnapshot
 
@@ -25,6 +26,7 @@ class DesSimConfig:
     decode_batch_coeff_ms: float = 0.25
     decode_kv_coeff_ms: float = 0.0025
     step_interval_ms: float = 10.0
+    offload_reload_ms_per_block: float = 0.0
 
 
 @dataclass(slots=True)
@@ -72,6 +74,7 @@ class DesSimBackend:
 
         # OrderedDict preserves LRU order: oldest at front, recently accessed at back
         self._kv_pool: OrderedDict[int, _CachedKVBlock] = OrderedDict()
+        self._kv_events: deque[KVBlockEvent] = deque(maxlen=16_384)
         self._anonymous_blocks_total = 0
 
         self._waiting: deque[_SimRequestState] = deque()
@@ -90,6 +93,14 @@ class DesSimBackend:
 
     def set_health(self, health: BackendHealth) -> None:
         self._health = health
+
+    def drain_kv_events(self) -> list[KVBlockEvent]:
+        """Drain buffered KV block store/eviction events emitted by the engine."""
+        if not self._kv_events:
+            return []
+        events = list(self._kv_events)
+        self._kv_events.clear()
+        return events
 
     @property
     def recomputed_tokens_total(self) -> int:
@@ -113,6 +124,14 @@ class DesSimBackend:
         for block_hash, blk in self._kv_pool.items():
             if blk.ref_count == 0:
                 del self._kv_pool[block_hash]
+                self._kv_events.append(
+                    KVBlockEvent(
+                        backend_id=self.backend_id,
+                        event_kind=KVEventKind.BLOCK_EVICTED,
+                        block_hashes=[block_hash],
+                        timestamp_ms=self._clock.now_ms(),
+                    )
+                )
                 return True
         return False
 
@@ -156,6 +175,7 @@ class DesSimBackend:
 
         # Pin matched blocks and allocate new prefix blocks
         pinned: list[int] = []
+        newly_stored: list[int] = []
         for idx, h in enumerate(hashes):
             if idx < matched_blocks and h in self._kv_pool:
                 blk = self._kv_pool[h]
@@ -163,8 +183,20 @@ class DesSimBackend:
                 self._kv_pool.move_to_end(h)
                 pinned.append(h)
             else:
+                if h not in self._kv_pool:
+                    newly_stored.append(h)
                 self._kv_pool[h] = _CachedKVBlock(block_hash=h, ref_count=1)
                 pinned.append(h)
+
+        if newly_stored:
+            self._kv_events.append(
+                KVBlockEvent(
+                    backend_id=self.backend_id,
+                    event_kind=KVEventKind.BLOCK_STORED,
+                    block_hashes=newly_stored,
+                    timestamp_ms=self._clock.now_ms(),
+                )
+            )
 
         state.pinned_hashes = pinned
         state.anonymous_blocks = extra_anon

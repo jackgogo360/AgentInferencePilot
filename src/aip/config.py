@@ -47,6 +47,7 @@ class AIPSettings(BaseSettings):
     )
     default_backend_kv_blocks: int = Field(default=1024, ge=16)
     served_model_name: str = "Qwen/Qwen3-0.6B"
+    tokenizer_model: str | None = None
 
     # KV cache block alignment (matches vLLM default 16 tokens/block)
     kv_block_size_tokens: int = Field(default=16, ge=1)
@@ -62,3 +63,13 @@ class AIPSettings(BaseSettings):
     dispatch_reroute_wait_ms: float = Field(default=350.0, ge=0.0)
     tenant_cost_half_life_ms: float = Field(default=30_000.0, gt=0.0)
     max_tenant_kv_share: float = Field(default=0.75, gt=0.1, le=1.0)
+
+    # Gray-failure slow-node circuit breaker and resilience options
+    enable_gray_circuit_breaker: bool = True
+    gray_failure_ttft_ratio: float = Field(default=3.0, gt=1.2)
+    gray_breaker_cooldown_ms: float = Field(default=2_000.0, gt=50.0)
+    enable_partial_prefix_resume: bool = False
+
+    # Pre-tool KV offload/prefetch hints and wave calibration
+    enable_tool_wait_offload_hint: bool = True
+    offload_tool_wait_threshold_ms: float = Field(default=1_500.0, ge=0.0)

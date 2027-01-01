@@ -203,7 +203,7 @@ async def _run_dag_task(
                 base_msgs,
                 task_id=task_id,
                 node_id="n0",
-                max_tokens=max_tokens,
+                max_tokens=max(48, max_tokens),
                 stream=False,
                 with_tools=True,
                 agent_meta={
@@ -357,6 +357,7 @@ async def benchmark_policy(
     num_shorts: int,
     max_tokens: int,
     concurrency: int,
+    tokenizer_model: str | None = None,
 ) -> PolicyHttpSummary:
     backends = {
         f"vllm-{idx}": HttpOpenAIBackend(
@@ -375,6 +376,7 @@ async def benchmark_policy(
         backend_urls=backend_urls,
         served_model_name=model,
         kv_block_size_tokens=block_size,
+        tokenizer_model=tokenizer_model,
     )
     app = create_app(settings=settings, backends=backends)
     server = uvicorn.Server(
@@ -451,7 +453,14 @@ async def benchmark_policy(
             e2es = [r.e2e_ms for r in req_stats if r.ok]
             total_prompt = sum(r.prompt_tokens for r in req_stats)
             total_cached = sum(r.cached_tokens for r in req_stats)
-            kv_hit_pct = (100.0 * total_cached / total_prompt) if total_prompt > 0 else 0.0
+            delta_hits = max(0, after_hits - before_hits)
+            delta_queries = max(0, after_queries - before_queries)
+            if total_cached > 0 and total_prompt > 0:
+                kv_hit_pct = 100.0 * total_cached / total_prompt
+            elif delta_queries > 0:
+                kv_hit_pct = 100.0 * delta_hits / delta_queries
+            else:
+                kv_hit_pct = 0.0
             total_tasks = num_dags + num_shorts
             cal_blocks = [
                 int(getattr(b, "_default_total_kv_blocks", 0)) for b in backends.values()
@@ -466,8 +475,8 @@ async def benchmark_policy(
                 e2e_p95_ms=_percentile(e2es, 95.0),
                 task_jct_p95_ms=_percentile(jcts, 95.0),
                 kv_hit_rate_pct=kv_hit_pct,
-                engine_delta_hits=max(0, after_hits - before_hits),
-                engine_delta_queries=max(0, after_queries - before_queries),
+                engine_delta_hits=delta_hits,
+                engine_delta_queries=delta_queries,
                 engine_delta_preemptions=max(0, after_preempts - before_preempts),
                 tool_calls_preserved=sum(1 for r in req_stats if r.has_tool_call),
                 calibrated_blocks=cal_blocks,
@@ -514,6 +523,7 @@ async def async_main(args: argparse.Namespace) -> list[PolicyHttpSummary]:
             num_shorts=args.num_shorts,
             max_tokens=args.max_tokens,
             concurrency=args.concurrency,
+            tokenizer_model=args.tokenizer_model,
         )
         summaries.append(summary)
     return summaries
@@ -542,6 +552,12 @@ def main() -> None:
     parser.add_argument("--num-shorts", type=int, default=4)
     parser.add_argument("--max-tokens", type=int, default=24)
     parser.add_argument("--concurrency", type=int, default=4)
+    parser.add_argument(
+        "--tokenizer-model",
+        type=str,
+        default=None,
+        help="Optional HuggingFace tokenizer model or local path for block hashing.",
+    )
     parser.add_argument("--output-md", type=str, default="outputs/http_vllm_report.md")
     parser.add_argument("--output-json", type=str, default="outputs/http_vllm_report.json")
     args = parser.parse_args()

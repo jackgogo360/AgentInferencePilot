@@ -10,14 +10,34 @@ from aip.benchmark import (
     RunSummary,
     TraceReplayer,
     generate_workload_by_name,
+    load_agentx_traces,
+    load_otel_agent_traces,
     save_report,
     summarize_replay,
 )
+from aip.benchmark.workloads import ScheduledTrace, load_traces_from_jsonl
 from aip.chaos import ChaosSchedule, FaultInjectingBackend
 from aip.clock import VirtualClock
 from aip.config import AdmissionMode, AIPSettings, PolicyKind
 from aip.interfaces import InferenceBackend
 from aip.scheduler import build_scheduler_for_policy
+
+
+def _load_configured_traces(
+    workload: str, seed: int, cfg_dict: dict[str, Any]
+) -> list[ScheduledTrace]:
+    trace_file_raw = cfg_dict.get("trace_file")
+    if trace_file_raw:
+        trace_path = Path(str(trace_file_raw))
+        fmt = str(cfg_dict.get("trace_format", "agentx")).lower()
+        if fmt == "agentx":
+            return load_agentx_traces(trace_path)
+        if fmt == "otel":
+            return load_otel_agent_traces(trace_path)
+        if fmt == "jsonl":
+            return load_traces_from_jsonl(trace_path)
+        raise ValueError(f"Unsupported trace_format: {fmt}")
+    return generate_workload_by_name(workload, seed=seed)
 
 
 async def run_single_experiment(
@@ -82,9 +102,25 @@ async def run_single_experiment(
         tenant_weights=tenant_weights,
         fanout_cap_per_backend=int(cfg_dict.get("fanout_cap_per_backend", 2)),
     )
-    traces = generate_workload_by_name(workload, seed=seed)
+    traces = _load_configured_traces(workload, seed, cfg_dict)
     replayer = TraceReplayer(scheduler=scheduler, clock=clock, block_size=block_size)
-    replay = await clock.run(replayer.run(traces))
+    replay_mode = str(cfg_dict.get("replay_mode", "open_loop")).lower()
+    if replay_mode == "n_lanes":
+        lanes = int(cfg_dict.get("concurrency_lanes", 8))
+        dur_raw = cfg_dict.get("duration_ms")
+        dur_ms = float(dur_raw) if dur_raw is not None else None
+        max_tasks_raw = cfg_dict.get("max_tasks")
+        max_tasks = int(max_tasks_raw) if max_tasks_raw is not None else None
+        replay = await clock.run(
+            replayer.run_n_lanes(
+                traces=traces,  # type: ignore[arg-type]
+                concurrency_lanes=lanes,
+                duration_ms=dur_ms,
+                max_tasks=max_tasks,
+            )
+        )
+    else:
+        replay = await clock.run(replayer.run(traces))
     return summarize_replay(workload=workload, policy=policy, seed=seed, replay=replay)
 
 

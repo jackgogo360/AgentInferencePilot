@@ -60,3 +60,43 @@ def test_synthetic_prefix_hashes_reuse_alignment() -> None:
 def test_invalid_block_size_raises() -> None:
     with pytest.raises(ValueError):
         compute_chained_token_block_hashes([1, 2, 3], block_size=0)
+
+
+def test_compute_prefix_hashes_for_text_and_hf_stub(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    import types
+
+    from aip.graph.prefix_hasher import build_hf_tokenizer_fn, compute_prefix_hashes_for_text
+
+    shared = "You are an autonomous agent. " * 8
+    h_a = compute_prefix_hashes_for_text(shared + "Task A", block_size=16)
+    h_b = compute_prefix_hashes_for_text(shared + "Task B", block_size=16)
+    assert len(h_a) >= 2
+    assert h_a[:-1] == h_b[:-1]
+
+    class _FakeTokenizer:
+        def encode(self, text: str, add_special_tokens: bool = False) -> list[int]:
+            assert add_special_tokens is False
+            return [ord(ch) for ch in text]
+
+    class _FakeAutoTokenizer:
+        @classmethod
+        def from_pretrained(cls, model: str, local_files_only: bool = True) -> _FakeTokenizer:
+            assert model == "Qwen/Qwen3-0.6B"
+            assert local_files_only is True
+            return _FakeTokenizer()
+
+    fake_mod = types.ModuleType("transformers")
+    fake_mod.AutoTokenizer = _FakeAutoTokenizer  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "transformers", fake_mod)
+
+    tok_fn = build_hf_tokenizer_fn("Qwen/Qwen3-0.6B", local_files_only=True)
+    hf_hashes = compute_prefix_hashes_for_text("hello world", block_size=4, tokenizer_fn=tok_fn)
+    assert hf_hashes == compute_chained_token_block_hashes(
+        [ord(ch) for ch in "hello world"], block_size=4
+    )
+
+    monkeypatch.setitem(sys.modules, "transformers", None)  # type: ignore[arg-type]
+    with pytest.raises(RuntimeError, match="transformers"):
+        build_hf_tokenizer_fn("Qwen/Qwen3-0.6B")
+

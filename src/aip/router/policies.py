@@ -264,6 +264,38 @@ class CacheAwareRouter:
                 if owners is not None:
                     owners.pop(backend_id, None)
 
+    def apply_kv_events(self, events: Sequence[object]) -> int:
+        """Apply exact engine BlockStored/BlockEvicted/AllBlocksCleared events."""
+        from aip.collector.kv_events import KVBlockEvent, KVEventKind
+
+        applied = 0
+        for raw_ev in events:
+            if not isinstance(raw_ev, KVBlockEvent):
+                continue
+            applied += 1
+            if raw_ev.event_kind == KVEventKind.ALL_CLEARED:
+                self.invalidate_backend(raw_ev.backend_id)
+            elif raw_ev.event_kind == KVEventKind.BLOCK_EVICTED:
+                for h in raw_ev.block_hashes:
+                    owners = self._prefix_index.get(h)
+                    if owners is not None:
+                        owners.pop(raw_ev.backend_id, None)
+                        if not owners:
+                            self._prefix_index.pop(h, None)
+            elif raw_ev.event_kind == KVEventKind.BLOCK_STORED:
+                ts = raw_ev.timestamp_ms or self._clock.now_ms()
+                for h in raw_ev.block_hashes:
+                    owners = self._prefix_index.get(h)
+                    if owners is None:
+                        owners = {}
+                        self._prefix_index[h] = owners
+                    else:
+                        self._prefix_index.move_to_end(h)
+                    owners[raw_ev.backend_id] = ts
+                while len(self._prefix_index) > self._max_indexed_blocks:
+                    self._prefix_index.popitem(last=False)
+        return applied
+
     def invalidate_backend(self, backend_id: str) -> None:
         self._backend_inflight.pop(backend_id, None)
         self._backend_inflight_tokens.pop(backend_id, None)
@@ -289,15 +321,18 @@ class ThunderAgentOriginRouter:
     def peek_origin(
         self, session_id: str, snapshots: Sequence[BackendSnapshot]
     ) -> str:
-        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
-        if not healthy:
+        alive = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not alive:
             raise RuntimeError("No healthy backend available for routing")
-        healthy_ids = {s.backend_id for s in healthy}
+        alive_ids = {s.backend_id for s in alive}
         pinned = self._session_origins.get(session_id)
-        if pinned is not None and pinned in healthy_ids:
+        if pinned is not None and pinned in alive_ids:
             return pinned
+        non_draining = [s for s in alive if s.health != BackendHealth.DRAINING]
+        if not non_draining:
+            raise RuntimeError("No non-draining healthy backend available for routing")
         chosen = min(
-            healthy,
+            non_draining,
             key=lambda s: (
                 s.kv_usage_ratio,
                 max(

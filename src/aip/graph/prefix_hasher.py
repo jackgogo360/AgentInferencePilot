@@ -1,5 +1,7 @@
+import importlib
 import struct
 from collections.abc import Callable, Sequence
+from typing import Any, cast
 
 import xxhash
 
@@ -83,6 +85,28 @@ def compute_prefix_hashes_for_text(
         approx_chars_per_block if approx_chars_per_block is not None else max(1, 4 * block_size)
     )
     return compute_chained_text_block_hashes(text, approx_chars_per_block=chars_per_block)
+
+
+def build_hf_tokenizer_fn(
+    model_name_or_path: str,
+    local_files_only: bool = True,
+) -> TokenizeFn:
+    """Lazily load a HuggingFace AutoTokenizer returning exact input token IDs."""
+    try:
+        transformers_mod = importlib.import_module("transformers")
+    except ImportError as exc:
+        raise RuntimeError(
+            "Optional package 'transformers' is required when tokenizer_model is configured"
+        ) from exc
+
+    auto_cls = transformers_mod.AutoTokenizer
+    tok: Any = auto_cls.from_pretrained(model_name_or_path, local_files_only=local_files_only)
+
+    def _encode(text: str) -> Sequence[int]:
+        ids = tok.encode(text, add_special_tokens=False)
+        return cast(Sequence[int], ids)
+
+    return _encode
 
 
 def compute_synthetic_prefix_hashes(

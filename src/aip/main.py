@@ -14,6 +14,7 @@ from aip.backends import DesSimBackend, DesSimConfig, HttpOpenAIBackend
 from aip.clock import Clock, RealClock
 from aip.collector import InMemoryTraceCollector, SessionInferrer
 from aip.config import AIPSettings, BackendKind
+from aip.graph import build_hf_tokenizer_fn
 from aip.interfaces import InferenceBackend
 from aip.proxy import build_openai_proxy_router
 from aip.scheduler import PilotSchedulerService, build_scheduler_for_policy
@@ -50,6 +51,9 @@ def create_app(
     """Create the AgentInferencePilot FastAPI application."""
     cfg = settings or AIPSettings()
     clk: Clock = clock or RealClock()
+    resolved_tok = tokenizer_fn
+    if resolved_tok is None and cfg.tokenizer_model:
+        resolved_tok = build_hf_tokenizer_fn(cfg.tokenizer_model)
     backend_map: dict[str, InferenceBackend] = (
         dict(backends) if backends is not None else _build_backends(cfg, clk)
     )
@@ -58,7 +62,7 @@ def create_app(
     inferrer = SessionInferrer(
         clock=clk,
         block_size=cfg.kv_block_size_tokens,
-        tokenizer_fn=tokenizer_fn,
+        tokenizer_fn=resolved_tok,
     )
     scheduler: PilotSchedulerService = build_scheduler_for_policy(
         policy_kind=cfg.policy,
@@ -92,7 +96,13 @@ def create_app(
     app.state.trace_collector = trace_collector
 
     app.include_router(
-        build_openai_proxy_router(scheduler, clk, inferrer, tokenizer_fn=tokenizer_fn)
+        build_openai_proxy_router(
+            scheduler,
+            clk,
+            inferrer,
+            tokenizer_fn=resolved_tok,
+            enable_partial_prefix_resume=cfg.enable_partial_prefix_resume,
+        )
     )
 
     @app.get("/healthz")
@@ -117,6 +127,61 @@ def create_app(
                     "owned_by": "agent-inference-pilot",
                 }
             ],
+        }
+
+    @app.post("/v1/aip/kv-events")
+    async def ingest_kv_events(payload: dict[str, Any]) -> dict[str, int]:
+        from aip.collector import parse_kv_event_payload
+
+        default_bid = str(payload.get("backend_id") or "")
+        events = parse_kv_event_payload(
+            backend_id=default_bid,
+            payload=payload,
+            timestamp_ms=clk.now_ms(),
+        )
+        apply_fn = getattr(scheduler.router, "apply_kv_events", None)
+        applied = int(apply_fn(events)) if callable(apply_fn) else 0
+        return {"received": len(events), "applied": applied}
+
+    @app.post("/v1/aip/backends/{backend_id}/drain")
+    async def drain_backend(backend_id: str) -> dict[str, Any]:
+        if not scheduler.set_backend_drain(backend_id, draining=True):
+            return {"ok": False, "backend_id": backend_id}
+        await scheduler.refresh_snapshots()
+        return {"ok": True, "backend_id": backend_id, "health": "draining"}
+
+    @app.post("/v1/aip/backends/{backend_id}/undrain")
+    async def undrain_backend(backend_id: str) -> dict[str, Any]:
+        if not scheduler.set_backend_drain(backend_id, draining=False):
+            return {"ok": False, "backend_id": backend_id}
+        await scheduler.refresh_snapshots()
+        return {"ok": True, "backend_id": backend_id, "health": "healthy"}
+
+    @app.post("/v1/aip/tasks/{task_id}/cancel")
+    async def cancel_task_endpoint(task_id: str) -> dict[str, Any]:
+        aborted = await scheduler.cancel_task(task_id, reason="api_cancelled")
+        return {"task_id": task_id, "aborted_count": aborted}
+
+    @app.post("/v1/aip/tasks/{task_id}/topology")
+    async def update_topology_endpoint(
+        task_id: str, payload: dict[str, Any]
+    ) -> dict[str, Any]:
+        new_fo_raw = payload.get("new_expected_fanout")
+        ws = scheduler.update_dag_topology(
+            task_id,
+            new_expected_fanout=int(new_fo_raw) if new_fo_raw is not None else None,
+            added_children=int(payload.get("added_children") or 0),
+            parent_node_id=(
+                str(payload["parent_node_id"]) if payload.get("parent_node_id") else None
+            ),
+        )
+        if ws is None:
+            return {"ok": False, "task_id": task_id}
+        return {
+            "ok": True,
+            "task_id": task_id,
+            "predicted_peak_blocks": ws.predicted_peak_blocks,
+            "total_siblings": ws.total_siblings,
         }
 
     @app.get("/v1/aip/status")
@@ -170,6 +235,12 @@ def run() -> None:
     parser.add_argument("--config", type=Path, default=None, help="Optional YAML settings file.")
     parser.add_argument("--host", type=str, default=None)
     parser.add_argument("--port", type=int, default=None)
+    parser.add_argument(
+        "--tokenizer-model",
+        type=str,
+        default=None,
+        help="Optional HuggingFace tokenizer model or local path for block hashing.",
+    )
     args = parser.parse_args()
 
     cfg = load_settings_from_yaml(args.config) if args.config is not None else AIPSettings()
@@ -177,6 +248,8 @@ def run() -> None:
         cfg.host = args.host
     if args.port is not None:
         cfg.port = args.port
+    if args.tokenizer_model is not None:
+        cfg.tokenizer_model = args.tokenizer_model
 
     configured_app = create_app(cfg)
     uvicorn.run(configured_app, host=cfg.host, port=cfg.port, reload=False)

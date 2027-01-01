@@ -102,6 +102,17 @@ class FaultInjectingBackend:
             return False
         return await self._inner.health_check()
 
+    def set_health(self, health: BackendHealth) -> None:
+        set_fn = getattr(self._inner, "set_health", None)
+        if callable(set_fn):
+            set_fn(health)
+
+    def drain_kv_events(self) -> list[object]:
+        drain_fn = getattr(self._inner, "drain_kv_events", None)
+        if callable(drain_fn):
+            return list(drain_fn())
+        return []
+
     async def close(self) -> None:
         close_fn = getattr(self._inner, "close", None)
         if callable(close_fn):

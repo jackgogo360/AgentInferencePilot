@@ -93,6 +93,23 @@ class BackendDispatchGate:
                 woken += 1
         return woken
 
+    def cancel_task(self, task_id: str) -> int:
+        """Cancel all queued waiters belonging to a cancelled task."""
+        cancelled = 0
+        for backend_id in list(self._queues.keys()):
+            q = self._queues[backend_id]
+            kept: list[_DispatchWaiter] = []
+            for waiter in q:
+                if waiter.meta.task_id == task_id:
+                    if not waiter.future.done():
+                        waiter.future.set_exception(BackendUnavailableError(backend_id))
+                        self._clock.bump()
+                    cancelled += 1
+                else:
+                    kept.append(waiter)
+            self._queues[backend_id] = kept
+        return cancelled
+
     def on_snapshots(self, snapshots: Sequence[BackendSnapshot]) -> None:
         """Update per-backend KV ratios, invalidate dead backends, and drain ready queues."""
         for snap in snapshots:

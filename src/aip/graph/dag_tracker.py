@@ -104,15 +104,21 @@ class DAGTracker:
 
         if meta.node_role == NodeRole.PLANNER:
             fanout = meta.expected_fanout if meta.expected_fanout > 0 else 2
-            # If the planner enters a long external tool wait (>= 400ms) before spawning workers,
-            # reserve only its immediate execution footprint plus bounded ramp cushion so incoming
-            # pipelines can overlap tool-wait phases cleanly.
+            wave = _get_wave_state(self)
+            wait_tag = "long" if meta.expected_tool_wait_ms >= 400.0 else "short"
+            shape_key = (state.tenant_id, f"planner:{fanout}:{wait_tag}")
+            calib = wave.shape_peak_ratio.get(shape_key, 1.0)
+            wave.shape_key[meta.task_id] = shape_key
             if meta.expected_tool_wait_ms >= 400.0:
                 cushion = min(fanout, 2) * max(8, int(req_blocks * 0.14))
-                return int(req_blocks * 1.15) + cushion
-            replica_factor = 1.6 if fanout > 2 else 1.0
-            worker_delta = max(12, int(req_blocks * 0.24))
-            return int(req_blocks * replica_factor) + fanout * worker_delta
+                raw_est = int(req_blocks * 1.15) + cushion
+            else:
+                replica_factor = 1.32 if fanout > 2 else 1.0
+                worker_delta = max(8, int(req_blocks * 0.16))
+                raw_est = int(req_blocks * replica_factor) + min(fanout, 2) * worker_delta
+            est = max(req_blocks, int(raw_est * calib))
+            wave.initial_est.setdefault(meta.task_id, est)
+            return est
 
         if meta.node_role == NodeRole.WORKER:
             # Stage-aware active working set keeping shared base + active delta headroom
@@ -153,7 +159,8 @@ class DAGTracker:
         # Task has active inference work now; clear prior idle tool-wait expiry hint
         state.expected_tool_ready_ts_ms = None
         state.last_expected_tool_wait_ms = 0.0
-        state.inflight_tool_hint_ms[meta.request_id] = meta.expected_tool_wait_ms
+        tool_q_scale = 1.0 + 0.25 * min(8, meta.tool_queue_depth)
+        state.inflight_tool_hint_ms[meta.request_id] = meta.expected_tool_wait_ms * tool_q_scale
 
         if meta.total_siblings > 0:
             state.total_siblings = max(state.total_siblings, meta.total_siblings)
@@ -217,6 +224,13 @@ class DAGTracker:
             shared_prefix_blocks=shared,
             unique_delta_blocks=delta,
         )
+        dedup_now = self._current_dedup_active_blocks(state)
+        wave = _get_wave_state(self)
+        wave.peak_observed[task_id] = max(
+            wave.peak_observed.get(task_id, 0),
+            dedup_now,
+            state.retained_prefix_blocks,
+        )
 
     def mark_rejected(self, task_id: str) -> None:
         state = self._tasks.get(task_id)
@@ -246,6 +260,12 @@ class DAGTracker:
 
         total_blocks = self._tokens_to_blocks(outcome.prompt_tokens + outcome.output_tokens)
         state.retained_prefix_blocks = max(state.retained_prefix_blocks, total_blocks)
+        wave = _get_wave_state(self)
+        wave.peak_observed[task_id] = max(
+            wave.peak_observed.get(task_id, 0),
+            total_blocks,
+            self._current_dedup_active_blocks(state),
+        )
 
         if not outcome.success and not state.active_requests:
             state.status = TaskStatus.FAILED
@@ -276,8 +296,16 @@ class DAGTracker:
                 state.barrier_first_finish_ts_ms = now_ms
 
     def complete_task(self, task_id: str, success: bool = True) -> None:
-        """Explicitly close a task lifecycle (used by DAG replayer or terminal hook)."""
+        """Explicitly close a task lifecycle and update online wave calibration."""
         state = self._tasks.get(task_id)
+        wave = _get_wave_state(self)
+        peak_obs = wave.peak_observed.pop(task_id, 0)
+        init_est = wave.initial_est.pop(task_id, 0)
+        s_key = wave.shape_key.pop(task_id, None)
+        if success and peak_obs > 0 and init_est > 0 and s_key is not None:
+            ratio = max(0.92, min(1.30, peak_obs / max(1, init_est)))
+            prev = wave.shape_peak_ratio.get(s_key, 1.0)
+            wave.shape_peak_ratio[s_key] = 0.75 * prev + 0.25 * ratio
         if state is None:
             return
         state.active_requests.clear()
@@ -285,6 +313,74 @@ class DAGTracker:
         state.expected_tool_ready_ts_ms = None
         state.predicted_peak_blocks = 0
         state.status = TaskStatus.COMPLETED if success else TaskStatus.FAILED
+
+    def cancel_task(self, task_id: str, reason: str = "cancelled") -> list[str]:
+        """Cancel an active or waiting DAG task and return aborted request IDs."""
+        del reason
+        wave = _get_wave_state(self)
+        wave.peak_observed.pop(task_id, None)
+        wave.initial_est.pop(task_id, None)
+        wave.shape_key.pop(task_id, None)
+        state = self._tasks.get(task_id)
+        if state is None:
+            return []
+        aborted_reqs = list(state.active_requests.keys())
+        state.active_requests.clear()
+        state.inflight_tool_hint_ms.clear()
+        state.expected_tool_ready_ts_ms = None
+        state.predicted_peak_blocks = 0
+        state.status = TaskStatus.CANCELLED
+        return aborted_reqs
+
+    def update_inflight_decode_blocks(
+        self,
+        task_id: str,
+        request_id: str,
+        current_total_tokens: int,
+    ) -> None:
+        """Stream live decode token growth into active KV reservation estimates."""
+        state = self._tasks.get(task_id)
+        if state is None:
+            return
+        fp = state.active_requests.get(request_id)
+        if fp is None:
+            return
+        cur_blocks = self._tokens_to_blocks(current_total_tokens)
+        if cur_blocks > fp.total_blocks:
+            fp.total_blocks = cur_blocks
+            fp.unique_delta_blocks = max(1, cur_blocks - fp.shared_prefix_blocks)
+            dedup_now = self._current_dedup_active_blocks(state)
+            state.predicted_peak_blocks = max(state.predicted_peak_blocks, dedup_now)
+            wave = _get_wave_state(self)
+            wave.peak_observed[task_id] = max(wave.peak_observed.get(task_id, 0), dedup_now)
+
+    def update_dag_topology(
+        self,
+        task_id: str,
+        *,
+        new_expected_fanout: int | None = None,
+        added_children: int = 0,
+        parent_node_id: str | None = None,
+    ) -> TaskWorkingSet | None:
+        """Dynamically mutate DAG branching fanout/siblings for recursive sub-agent discovery."""
+        del parent_node_id
+        state = self._tasks.get(task_id)
+        if state is None:
+            return None
+        if new_expected_fanout is not None:
+            state.expected_fanout = max(0, new_expected_fanout)
+            state.total_siblings = max(state.total_siblings, state.expected_fanout)
+        if added_children > 0:
+            state.expected_fanout += added_children
+            state.total_siblings += added_children
+        if state.expected_fanout > 0:
+            state.remaining_critical_turns = max(state.remaining_critical_turns, 2)
+        base = max(state.shared_base_blocks, state.retained_prefix_blocks)
+        wave_width = min(max(1, state.expected_fanout), 2)
+        worker_delta = max(6, int(base * 0.12))
+        dedup_now = self._current_dedup_active_blocks(state)
+        state.predicted_peak_blocks = max(dedup_now, base + wave_width * worker_delta)
+        return self._to_working_set(state)
 
     def get_barrier_wait_ms(self, task_id: str) -> float:
         """Elapsed time since the first parallel branch in task finished its work."""
@@ -364,7 +460,13 @@ class DAGTracker:
             tid
             for tid, s in self._tasks.items()
             if (
-                s.status in (TaskStatus.COMPLETED, TaskStatus.REJECTED, TaskStatus.FAILED)
+                s.status
+                in (
+                    TaskStatus.COMPLETED,
+                    TaskStatus.REJECTED,
+                    TaskStatus.FAILED,
+                    TaskStatus.CANCELLED,
+                )
                 and (now_ms - s.last_active_ts_ms > self._idle_task_ttl_ms)
             )
             or (
@@ -382,6 +484,11 @@ class DAGTracker:
             if state.total_siblings > 0
             else 0.0
         )
+        offload_eligible = (
+            state.status == TaskStatus.WAITING_TOOL
+            and state.expected_tool_ready_ts_ms is not None
+            and (state.expected_tool_ready_ts_ms - self._clock.now_ms()) >= 1_500.0
+        )
         return TaskWorkingSet(
             task_id=state.task_id,
             tenant_id=state.tenant_id,
@@ -392,7 +499,27 @@ class DAGTracker:
             predicted_peak_blocks=state.predicted_peak_blocks,
             remaining_critical_turns=state.remaining_critical_turns,
             expected_tool_ready_ts_ms=state.expected_tool_ready_ts_ms,
+            offload_eligible=offload_eligible,
             completed_siblings=state.completed_siblings,
             total_siblings=state.total_siblings,
             barrier_pressure=barrier_pressure,
         )
+
+
+class _WaveState:
+    __slots__ = ("shape_peak_ratio", "peak_observed", "initial_est", "shape_key")
+
+    def __init__(self) -> None:
+        self.shape_peak_ratio: dict[tuple[str, str], float] = {}
+        self.peak_observed: dict[str, int] = {}
+        self.initial_est: dict[str, int] = {}
+        self.shape_key: dict[str, tuple[str, str]] = {}
+
+
+def _get_wave_state(tracker: DAGTracker) -> _WaveState:
+    st = getattr(tracker, "_wave_ext_state", None)
+    if isinstance(st, _WaveState):
+        return st
+    new_st = _WaveState()
+    tracker._wave_ext_state = new_st  # type: ignore[attr-defined]
+    return new_st

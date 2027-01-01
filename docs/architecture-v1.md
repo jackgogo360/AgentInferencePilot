@@ -146,9 +146,17 @@ flowchart TB
 
 ## 6. 研发路线图与验收进展
 
-- **v0.1（已完成）**：Python 3.12 基础骨架、`VirtualClock`、`DesSimBackend`（Paged KV + 抢占重算）、`TraceReplayer`、4 策略对比实验闭环。
-- **v0.2（已完成）**：升级 `HttpOpenAIBackend` 与 OpenAI 代理（透传 `tool_calls` 与 `stream_options`）、对接真实双副本 `vLLM 0.36.0+cpu`（`Qwen/Qwen3-0.6B`），端到端任务 100% 跑通、TTFT 降低 **2.8–4.7×**、观测到真实 `vllm:prefix_cache_hits_total`（70.4% 命中率）。
-- **v0.2.5 / v0.3（当前推进）**：
-  - 落地 **`thunder_agent_session`** 对照基线与 **DAG-Aware 核心调度升级**（`BackendDispatchGate` 屏障/拖尾加速、Tool-Wait 弹性租约与回填、非对称 DAG 负载对比验证）；
-  - 落地故障注入中间件（副本宕机、慢节点、KV 收缩 + Session Re-homing）与 `AgentX` 轨迹导入适配器。
-- **v0.4**：多卡 GPU 集群压测真实 `AgentX` 长上下文轨迹，评估 Go（`llm-d-router` EPP 插件）或 Rust（数据面加速）演进并发布可复现实验白皮书。
+- **v0.1（已完成）**：Python 3.12 基础骨架、`VirtualClock`、`DesSimBackend`（Paged KV + 抢占重算）、`TraceReplayer`、多策略对比实验闭环。
+- **v0.2（已完成）**：升级 `HttpOpenAIBackend` 与 OpenAI 代理（透传 `tool_calls`、`stream_options` 与 `--tokenizer-model` HF Tokenizer 分块对齐）、对接真实双副本 `vLLM 0.36.0+cpu`（`Qwen/Qwen3-0.6B`），端到端任务 100% 跑通。
+- **v0.3（已完成）**：
+  - 落地 **`thunder_agent_session`** 对照基线与 **DAG-Aware 核心调度**（`BackendDispatchGate` 屏障/拖尾加速、Tool-Wait 弹性租约与回填、多租户 DRR 与 KV 配额上限）；
+  - 落地故障注入中间件与韧性机制：**精确 KV Block 事件同步**（`BlockStored` / `BlockEvicted` + Webhook `/v1/aip/kv-events`）、**Gray-Failure 慢节点熔断与指数退避半开恢复**、**`DRAINING` 优雅摘流**（`/v1/aip/backends/{id}/drain`）、**DAG 级联取消**与可选 SSE 部分前缀恢复。
+- **v0.4（仿真/控制面能力已完成，多卡 GPU 待实测）**：
+  - **Wave-Based 工作集与在线拓扑学习**：`PLANNER` 采用 Wave-1 活跃窗口 + 在线 EWMA 峰值校准；`SessionInferrer` 在线学习 `(tenant_id, sys_prefix_hash)` 的 P75 输出长度与突发分支扇出；支持流式 Decode KV 增量更新、`POST /v1/aip/tasks/{task_id}/topology` 动态扩树与 `tool_queue_depth` 预卸载提示。
+  - **AgentX / OTel 轨迹与 N-Lane 稳态回放**：新增 `load_agentx_traces`、`load_otel_agent_traces`、`TraceReplayer.run_n_lanes` 及 `scripts/run_sim_cluster.py`（兼容 `llm-d-inference-sim` HTTP/Prometheus 接口）。
+  - **近期可复现仿真基准对比结果**（5 种子均值 / 12-Lane 稳态压测）：
+    - `dag_vs_thunder_suite`（`multi_agent_fanout`）：`task_aware_full` 实现 **100.0% SLO Goodput**、**50.1% KV 命中率**、**2376.9 ms TTFT P95**（较 `thunder_agent_session` 的 `4091.5 ms` 降低 **41.9%**）及 **8981.2 ms Task JCT P95**（对比 `14016.0 ms`）。
+    - `dag_vs_thunder_suite`（`asymmetric_dag_toolwait`）：`task_aware_full` 实现 **82.3% SLO Goodput**（超越 `thunder_agent_session` 的 `53.1%` **+29.2 个百分点**）与 **2848.1 ms TTFT P95**（对比 `7019.8 ms`）。
+    - `agentx_scale_suite`（4 副本 12-Lane N-Lane 稳态回收）：`task_aware_full` 在两类工作负载均达到 **100.0% SLO Goodput**，抢占总数显著低于对照策略（`multi_agent_fanout` 81.0 vs ThunderAgent 157.0 / CacheAwareOnly 154.0；`asymmetric_dag_toolwait` 21.5 最低）。
+    - `chaos_failover_suite`（宕机窗口与抖动注入）：`task_aware_full` 在 `asymmetric_dag_toolwait` 取得 **60.3% Goodput**（`thunder_agent_session` 38.5%）与最少抢占 **19.7**；`mixed_multitenant` 取得 **100.0% Goodput** 与 **1.000** Jain 公平性。
+  - **GPU 生产验证（Stage 4）**：在多卡 GPU 集群上运行真实长上下文 `AgentX` 轨迹并评估 PD 分离及 Kubernetes 部署。
