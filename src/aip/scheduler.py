@@ -62,6 +62,9 @@ class PilotSchedulerService:
         block_size: int = 16,
         poll_interval_ms: float = 200.0,
         dispatch_gate: BackendDispatchGate | None = None,
+        enable_gray_circuit_breaker: bool = True,
+        gray_failure_ttft_ratio: float = 3.0,
+        gray_breaker_cooldown_ms: float = 2_000.0,
     ) -> None:
         self.policy_kind = policy_kind
         self.backends = dict(backends)
@@ -75,13 +78,34 @@ class PilotSchedulerService:
         self.dispatch_gate: BackendDispatchGate = dispatch_gate or BackendDispatchGate(
             clock=self._clock, unlimited=True
         )
+        self._enable_gray_circuit_breaker = enable_gray_circuit_breaker
+        self._gray_failure_ttft_ratio = max(1.2, gray_failure_ttft_ratio)
+        self._gray_breaker_cooldown_ms = max(50.0, gray_breaker_cooldown_ms)
 
         self._active_leases: dict[str, tuple[InferenceRequestMeta, DispatchLease]] = {}
         self._backend_ttft_history: dict[str, deque[float]] = {}
         self._backend_tpot_history: dict[str, deque[float]] = {}
+        self._manual_health: dict[str, BackendHealth] = {}
+        self._consecutive_failures: dict[str, int] = {}
+        self._degraded_until_ms: dict[str, float] = {}
+        self._degraded_streak: dict[str, int] = {}
+        self._half_open_probe_in_flight: dict[str, str] = {}
         self._last_snapshots: list[BackendSnapshot] = []
         self._poll_task: asyncio.Task[None] | None = None
         self._stopped = False
+
+    def set_backend_drain(self, backend_id: str, draining: bool = True) -> bool:
+        """Mark or unmark a backend as DRAINING (refuse new sessions, finish active)."""
+        if backend_id not in self.backends:
+            return False
+        if draining:
+            self._manual_health[backend_id] = BackendHealth.DRAINING
+        else:
+            self._manual_health.pop(backend_id, None)
+        set_fn = getattr(self.backends[backend_id], "set_health", None)
+        if callable(set_fn):
+            set_fn(BackendHealth.DRAINING if draining else BackendHealth.HEALTHY)
+        return True
 
     async def start(self) -> None:
         """Start background telemetry polling loop."""
@@ -104,6 +128,7 @@ class PilotSchedulerService:
         return list(self._last_snapshots)
 
     async def refresh_snapshots(self) -> list[BackendSnapshot]:
+        now_ms = self._clock.now_ms()
         active_tokens_by_backend: dict[str, int] = {}
         for meta, lease in self._active_leases.values():
             est_tokens = meta.prompt_token_count + max(1, meta.max_output_tokens // 2)
@@ -112,9 +137,19 @@ class PilotSchedulerService:
             )
 
         snaps: list[BackendSnapshot] = []
+        apply_kv_events = getattr(self.router, "apply_kv_events", None)
         for backend_id, backend in self.backends.items():
+            drain_kv = getattr(backend, "drain_kv_events", None)
+            if callable(drain_kv):
+                kv_evs = drain_kv()
+                if kv_evs and callable(apply_kv_events):
+                    apply_kv_events(kv_evs)
+
             snap = await backend.get_snapshot()
             updates: dict[str, Any] = {}
+            manual = self._manual_health.get(backend_id)
+            if manual == BackendHealth.DRAINING and snap.health != BackendHealth.UNHEALTHY:
+                updates["health"] = BackendHealth.DRAINING
             if snap.health != BackendHealth.UNHEALTHY:
                 if snap.active_decode_tokens == 0 and backend_id in active_tokens_by_backend:
                     updates["active_decode_tokens"] = active_tokens_by_backend[backend_id]
@@ -147,6 +182,49 @@ class PilotSchedulerService:
                 invalidate_adm = getattr(self.admission, "invalidate_backend", None)
                 if callable(invalidate_adm):
                     invalidate_adm(backend_id)
+
+        if self._enable_gray_circuit_breaker:
+            effective_ttfts: dict[str, float] = {}
+            for s in snaps:
+                if s.health == BackendHealth.UNHEALTHY:
+                    continue
+                hist = self._backend_ttft_history.get(s.backend_id)
+                eff = (sum(hist) / len(hist)) if hist else s.avg_ttft_ms
+                if eff > 0.0:
+                    effective_ttfts[s.backend_id] = eff
+            updated_snaps: list[BackendSnapshot] = []
+            for snap in snaps:
+                bid = snap.backend_id
+                if snap.health in (BackendHealth.UNHEALTHY, BackendHealth.DRAINING):
+                    updated_snaps.append(snap)
+                    continue
+                eff_ttft = effective_ttfts.get(bid, 0.0)
+                peer_ttfts = sorted(
+                    v for k, v in effective_ttfts.items() if k != bid
+                )
+                peer_median = peer_ttfts[len(peer_ttfts) // 2] if peer_ttfts else 0.0
+                is_slow = (
+                    bool(peer_ttfts)
+                    and eff_ttft > max(200.0, peer_median * self._gray_failure_ttft_ratio)
+                )
+                is_failing = self._consecutive_failures.get(bid, 0) >= 2
+                cooldown_active = self._degraded_until_ms.get(bid, 0.0) > now_ms
+                if (
+                    is_slow
+                    or is_failing
+                    or cooldown_active
+                    or snap.health == BackendHealth.DEGRADED
+                ):
+                    if bid not in self._degraded_until_ms:
+                        streak = self._degraded_streak.get(bid, 0)
+                        cooldown = min(16_000.0, self._gray_breaker_cooldown_ms * (2**streak))
+                        self._degraded_until_ms[bid] = now_ms + cooldown
+                        self._degraded_streak[bid] = streak + 1
+                    if snap.health == BackendHealth.HEALTHY:
+                        snap = snap.model_copy(update={"health": BackendHealth.DEGRADED})
+                updated_snaps.append(snap)
+            snaps = updated_snaps
+
         self._last_snapshots = snaps
         self.dispatch_gate.on_snapshots(snaps)
         return snaps
@@ -171,14 +249,43 @@ class PilotSchedulerService:
         snapshots: Sequence[BackendSnapshot],
         exclude_backends: set[str] | None,
     ) -> str:
-        if exclude_backends:
-            if isinstance(self.router, CacheAwareRouter):
-                return self.router.select_backend(
-                    meta, snapshots, exclude_backends=exclude_backends
-                )
-            filtered = [s for s in snapshots if s.backend_id not in exclude_backends]
-            return self.router.select_backend(meta, filtered)
-        return self.router.select_backend(meta, snapshots)
+        excl = exclude_backends or set()
+        alive = [
+            s
+            for s in snapshots
+            if s.health != BackendHealth.UNHEALTHY and s.backend_id not in excl
+        ]
+        if not alive:
+            raise RuntimeError("No healthy backend available for routing")
+
+        is_cont = self.dag_tracker.is_task_admitted(meta.task_id) or bool(meta.parent_node_ids)
+        eligible = (
+            alive
+            if is_cont
+            else [s for s in alive if s.health != BackendHealth.DRAINING]
+        )
+        if not eligible:
+            raise RuntimeError("No non-draining healthy backend available for routing")
+
+        healthy_only = [s for s in eligible if s.health == BackendHealth.HEALTHY]
+        if healthy_only and len(healthy_only) < len(eligible):
+            now_ms = self._clock.now_ms()
+            for snap in eligible:
+                bid = snap.backend_id
+                if (
+                    snap.health == BackendHealth.DEGRADED
+                    and bid not in self._half_open_probe_in_flight
+                    and now_ms >= self._degraded_until_ms.get(bid, 0.0)
+                ):
+                    self._half_open_probe_in_flight[bid] = meta.request_id
+                    return bid
+            eligible = healthy_only
+
+        if isinstance(self.router, CacheAwareRouter):
+            return self.router.select_backend(
+                meta, eligible, exclude_backends=excl
+            )
+        return self.router.select_backend(meta, eligible)
 
     async def acquire_schedule(
         self,
@@ -198,6 +305,7 @@ class PilotSchedulerService:
 
         if not admitted:
             self.dag_tracker.mark_rejected(meta.task_id)
+            reason = str(getattr(self.admission, "last_reject_reason", "admission_rejected"))
             t1 = time.perf_counter_ns()
             overhead_ms = ((t_pre_wait - t0) + (t1 - t_post_wait)) / 1_000_000.0
             SCHEDULER_OVERHEAD_MS.labels(policy=self.policy_kind.value).observe(overhead_ms)
@@ -213,12 +321,12 @@ class PilotSchedulerService:
                     task_id=meta.task_id,
                     node_id=meta.node_id,
                     request_id=meta.request_id,
-                    metadata={"queue_wait_ms": round(queue_wait_ms, 3)},
+                    metadata={"queue_wait_ms": round(queue_wait_ms, 3), "reason": reason},
                 )
             )
             return SchedulingDecision(
                 admitted=False,
-                reject_reason="admission_rejected",
+                reject_reason=reason,
                 queue_wait_ms=queue_wait_ms,
                 scheduler_overhead_ms=overhead_ms,
             )
@@ -469,24 +577,55 @@ class PilotSchedulerService:
         REQUESTS_TOTAL.labels(
             policy=self.policy_kind.value, tenant_id=lease.tenant_id, outcome=outcome_label
         ).inc()
+        bid = lease.backend_id
         if outcome.success:
+            self._consecutive_failures[bid] = 0
             if outcome.ttft_ms > 0.0:
-                self._backend_ttft_history.setdefault(
-                    lease.backend_id, deque(maxlen=64)
-                ).append(outcome.ttft_ms)
+                self._backend_ttft_history.setdefault(bid, deque(maxlen=16)).append(
+                    outcome.ttft_ms
+                )
             REQUEST_TTFT_MS.labels(
                 policy=self.policy_kind.value, tenant_id=lease.tenant_id
             ).observe(outcome.ttft_ms)
             if outcome.tpot_ms > 0:
-                self._backend_tpot_history.setdefault(
-                    lease.backend_id, deque(maxlen=64)
-                ).append(outcome.tpot_ms)
+                self._backend_tpot_history.setdefault(bid, deque(maxlen=16)).append(
+                    outcome.tpot_ms
+                )
                 REQUEST_TPOT_MS.labels(
                     policy=self.policy_kind.value, tenant_id=lease.tenant_id
                 ).observe(outcome.tpot_ms)
             if outcome.prompt_tokens > 0:
                 hit_ratio = min(1.0, outcome.cached_prefix_tokens / outcome.prompt_tokens)
                 KV_CACHE_HIT_RATIO.labels(policy=self.policy_kind.value).observe(hit_ratio)
+        else:
+            self._consecutive_failures[bid] = self._consecutive_failures.get(bid, 0) + 1
+
+        if self._half_open_probe_in_flight.get(bid) == lease.request_id:
+            self._half_open_probe_in_flight.pop(bid, None)
+            peer_ttfts = [
+                s.avg_ttft_ms
+                for s in self._last_snapshots
+                if s.backend_id != bid
+                and s.health == BackendHealth.HEALTHY
+                and s.avg_ttft_ms > 0.0
+            ]
+            baseline_ttft = min(peer_ttfts) if peer_ttfts else 100.0
+            healthy_probe = outcome.success and outcome.ttft_ms <= max(
+                250.0, baseline_ttft * max(1.8, self._gray_failure_ttft_ratio * 0.7)
+            )
+            if healthy_probe:
+                self._degraded_until_ms.pop(bid, None)
+                self._degraded_streak[bid] = 0
+                hist = self._backend_ttft_history.get(bid)
+                if hist is not None:
+                    hist.clear()
+                    if outcome.ttft_ms > 0.0:
+                        hist.append(outcome.ttft_ms)
+            else:
+                streak = self._degraded_streak.get(bid, 1)
+                cooldown = min(16_000.0, self._gray_breaker_cooldown_ms * (2**streak))
+                self._degraded_until_ms[bid] = self._clock.now_ms() + cooldown
+                self._degraded_streak[bid] = streak + 1
 
         await self._emit(
             TraceEvent(
@@ -519,6 +658,73 @@ class PilotSchedulerService:
         on_rel = getattr(self.admission, "on_task_released", None)
         if callable(on_rel):
             on_rel(snapshots)
+
+    async def cancel_task(self, task_id: str, reason: str = "client_disconnected") -> int:
+        """Cascade-cancel all pending/in-flight slots and KV reservations for a DAG task."""
+        aborted = 0
+        cancel_adm = getattr(self.admission, "cancel_task", None)
+        if callable(cancel_adm):
+            aborted += int(cancel_adm(task_id))
+        aborted += self.dispatch_gate.cancel_task(task_id)
+
+        matching_leases = [
+            (lid, rec)
+            for lid, rec in list(self._active_leases.items())
+            if rec[0].task_id == task_id
+        ]
+        for lid, (meta, lease) in matching_leases:
+            self._active_leases.pop(lid, None)
+            self.dispatch_gate.release(lease.backend_id)
+            fail_outcome = RequestOutcome(
+                request_id=meta.request_id,
+                backend_id=lease.backend_id,
+                success=False,
+                prompt_tokens=meta.prompt_token_count,
+                error_message=reason,
+            )
+            on_fin = getattr(self.router, "on_request_finished", None)
+            if callable(on_fin):
+                on_fin(meta, lease.backend_id, fail_outcome)
+            on_adm_fin = getattr(self.admission, "on_request_finished", None)
+            if callable(on_adm_fin):
+                on_adm_fin(meta, lease.backend_id, fail_outcome, is_terminal_node=True)
+            aborted += 1
+
+        aborted_reqs = self.dag_tracker.cancel_task(task_id, reason=reason)
+        aborted = max(aborted, len(aborted_reqs))
+        await self._emit(
+            TraceEvent(
+                event_ts_ms=self._clock.now_ms(),
+                event_type="cancelled",
+                tenant_id="default",
+                session_id=task_id,
+                task_id=task_id,
+                node_id="*",
+                request_id=f"cancel-{task_id}",
+                metadata={"reason": reason, "aborted_count": aborted},
+            )
+        )
+        snapshots = await self.refresh_snapshots()
+        on_rel = getattr(self.admission, "on_task_released", None)
+        if callable(on_rel):
+            on_rel(snapshots)
+        return aborted
+
+    def update_dag_topology(
+        self,
+        task_id: str,
+        *,
+        new_expected_fanout: int | None = None,
+        added_children: int = 0,
+        parent_node_id: str | None = None,
+    ) -> Any:
+        """Dynamically adjust DAG branching structure for recursive sub-agent trees."""
+        return self.dag_tracker.update_dag_topology(
+            task_id,
+            new_expected_fanout=new_expected_fanout,
+            added_children=added_children,
+            parent_node_id=parent_node_id,
+        )
 
 
 def build_scheduler_for_policy(
@@ -584,6 +790,8 @@ def build_scheduler_for_policy(
             slo_reject_grace_ratio=cfg.slo_reject_grace_ratio,
             tenant_cost_half_life_ms=cfg.tenant_cost_half_life_ms,
             max_tenant_kv_share=cfg.max_tenant_kv_share,
+            enable_tool_wait_offload_hint=cfg.enable_tool_wait_offload_hint,
+            offload_tool_wait_threshold_ms=cfg.offload_tool_wait_threshold_ms,
         )
         dispatch_gate = BackendDispatchGate(
             max_inflight_per_backend=cfg.max_backend_inflight,
@@ -610,6 +818,9 @@ def build_scheduler_for_policy(
         block_size=cfg.kv_block_size_tokens,
         poll_interval_ms=float(cfg.telemetry_poll_interval_ms),
         dispatch_gate=dispatch_gate,
+        enable_gray_circuit_breaker=cfg.enable_gray_circuit_breaker,
+        gray_failure_ttft_ratio=cfg.gray_failure_ttft_ratio,
+        gray_breaker_cooldown_ms=cfg.gray_breaker_cooldown_ms,
     )
 
 

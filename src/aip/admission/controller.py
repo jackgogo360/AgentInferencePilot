@@ -31,22 +31,38 @@ class _PendingEntry:
 class PassthroughAdmissionController:
     """No-op admission gate used for baseline strategies (RR / SQ / CacheAwareOnly)."""
 
+    def __init__(self) -> None:
+        self.last_reject_reason: str = "admission_rejected"
+
     async def admit_or_wait(
         self,
         meta: InferenceRequestMeta,
         working_set: TaskWorkingSet,
         snapshots: Sequence[BackendSnapshot],
     ) -> bool:
-        healthy = any(s.health != BackendHealth.UNHEALTHY for s in snapshots)
-        if not healthy:
+        alive = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not alive:
+            self.last_reject_reason = "no_healthy_backend"
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
+            ).inc()
+            return False
+        if not meta.parent_node_ids and all(
+            s.health == BackendHealth.DRAINING for s in alive
+        ):
+            self.last_reject_reason = "backends_draining"
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="backends_draining"
             ).inc()
             return False
         ADMISSIONS_TOTAL.labels(
             tenant_id=meta.tenant_id, decision="admit", reason="passthrough"
         ).inc()
         return True
+
+    def cancel_task(self, task_id: str) -> int:
+        del task_id
+        return 0
 
     def on_telemetry_update(self, snapshots: Sequence[BackendSnapshot]) -> None:
         return
@@ -94,6 +110,8 @@ class TaskAwareAdmissionController:
         slo_reject_grace_ratio: float = 1.08,
         tenant_cost_half_life_ms: float = 30_000.0,
         max_tenant_kv_share: float = 0.75,
+        enable_tool_wait_offload_hint: bool = True,
+        offload_tool_wait_threshold_ms: float = 1_500.0,
     ) -> None:
         self._dag_tracker = dag_tracker
         self._clock: Clock = clock or RealClock()
@@ -109,6 +127,8 @@ class TaskAwareAdmissionController:
         self._slo_reject_grace_ratio = max(1.0, slo_reject_grace_ratio)
         self._tenant_cost_half_life_ms = max(100.0, tenant_cost_half_life_ms)
         self._max_tenant_kv_share = max(0.1, min(1.0, max_tenant_kv_share))
+        self._enable_tool_wait_offload_hint = enable_tool_wait_offload_hint
+        self._offload_tool_wait_threshold_ms = max(0.0, offload_tool_wait_threshold_ms)
 
         self._clean_polls = 0
         self._pending: list[_PendingEntry] = []
@@ -118,6 +138,7 @@ class TaskAwareAdmissionController:
         self._prev_preemption_totals: dict[str, int] = {}
         self._ewma_tpot_ms = 4.0
         self._ewma_prefill_ms = 60.0
+        self.last_reject_reason: str = "admission_rejected"
         ADMISSION_WATERMARK_ALPHA.set(self._alpha)
 
     @property
@@ -205,7 +226,11 @@ class TaskAwareAdmissionController:
         snapshots: Sequence[BackendSnapshot],
         meta: InferenceRequestMeta | None = None,
     ) -> bool:
-        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        healthy = [
+            s
+            for s in snapshots
+            if s.health not in (BackendHealth.UNHEALTHY, BackendHealth.DRAINING)
+        ]
         if not healthy:
             return False
 
@@ -255,8 +280,8 @@ class TaskAwareAdmissionController:
 
         # Physical-waterline elastic admission: when physical KV on engines is uncrowded
         # (<72%) AND either the arriving planner enters a long tool wait (>=400ms) or
-        # existing DAGs sit in tool waits (>=300ms), allow soft logical overlap while keeping
-        # a strict physical KV guard.
+        # existing DAGs sit in tool waits (>=300ms), or engines sit below 60% KV with
+        # near-empty replica waiting queues, admit the next wave safely under physical guard.
         if phys_ratio < 0.72 and total_waiting < len(healthy) * 4 and has_tool_wait_overlap:
             soft_budget = min(0.96, max(self._alpha + 0.12, 0.94)) * total_capacity
             phys_budget = max(budget, 0.88 * total_capacity)
@@ -266,7 +291,21 @@ class TaskAwareAdmissionController:
             ):
                 return True
 
-        # Tool-Wait-Aware Short-Task Backfill:
+        if (
+            meta is not None
+            and meta.expected_fanout > 2
+            and phys_ratio < 0.60
+            and total_waiting <= len(healthy)
+        ):
+            soft_budget = 0.96 * total_capacity
+            phys_budget = 0.84 * total_capacity
+            if (
+                observed_used + working_set.predicted_peak_blocks <= phys_budget
+                and inflight_predicted + working_set.predicted_peak_blocks <= soft_budget
+            ):
+                return True
+
+        # Tool-Wait-Aware Short-Task Backfill + Pre-Tool Offload Hint:
         # While admitted DAGs sit idle in WAITING_TOOL, admit short tasks whose execution
         # completes cleanly before the earliest WAITING_TOOL wakeup using active running headroom.
         if self._is_backfill_eligible(meta, working_set):
@@ -274,7 +313,18 @@ class TaskAwareAdmissionController:
                 self._dag_tracker.get_effective_inflight_blocks(for_short_backfill=True)
                 + self._provisional_blocks
             )
-            backfill_budget = min(0.96, max(self._alpha + 0.08, 0.94)) * total_capacity
+            window_ms = self._dag_tracker.get_tool_wait_backfill_window_ms()
+            offload_bonus = (
+                0.02
+                if (
+                    self._enable_tool_wait_offload_hint
+                    and window_ms >= self._offload_tool_wait_threshold_ms
+                )
+                else 0.0
+            )
+            backfill_budget = (
+                min(0.97, max(self._alpha + 0.08, 0.94) + offload_bonus) * total_capacity
+            )
             backfill_used = max(running_predicted, observed_used)
             if backfill_used + working_set.predicted_peak_blocks <= backfill_budget:
                 return total_waiting < len(healthy) * 8
@@ -331,14 +381,31 @@ class TaskAwareAdmissionController:
     def invalidate_backend(self, backend_id: str) -> None:
         self._prev_preemption_totals.pop(backend_id, None)
 
+    def cancel_task(self, task_id: str) -> int:
+        """Abort any queued gate entries belonging to a cancelled task."""
+        cancelled = 0
+        kept: list[_PendingEntry] = []
+        for entry in self._pending:
+            if entry.meta.task_id == task_id:
+                entry.last_reason = "task_cancelled"
+                if not entry.future.done():
+                    entry.future.set_result(False)
+                    self._clock.bump()
+                cancelled += 1
+            else:
+                kept.append(entry)
+        self._pending = kept
+        return cancelled
+
     async def admit_or_wait(
         self,
         meta: InferenceRequestMeta,
         working_set: TaskWorkingSet,
         snapshots: Sequence[BackendSnapshot],
     ) -> bool:
-        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
-        if not healthy:
+        alive = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not alive:
+            self.last_reject_reason = "no_healthy_backend"
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="reject", reason="no_healthy_backend"
             ).inc()
@@ -351,8 +418,17 @@ class TaskAwareAdmissionController:
             ).inc()
             return True
 
+        accepting = [s for s in alive if s.health != BackendHealth.DRAINING]
+        if not accepting:
+            self.last_reject_reason = "backends_draining"
+            ADMISSIONS_TOTAL.labels(
+                tenant_id=meta.tenant_id, decision="reject", reason="backends_draining"
+            ).inc()
+            return False
+
         now_ms = self._clock.now_ms()
         if self._is_slo_infeasible(meta, working_set, now_ms):
+            self.last_reject_reason = "slo_infeasible"
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="reject", reason="slo_infeasible"
             ).inc()
@@ -377,6 +453,7 @@ class TaskAwareAdmissionController:
             return True
 
         if len(self._pending) >= self._max_queue_size:
+            self.last_reject_reason = "queue_full"
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="reject", reason="queue_full"
             ).inc()
@@ -419,6 +496,7 @@ class TaskAwareAdmissionController:
                         tenant_id=meta.tenant_id, decision="admit", reason="queued"
                     ).inc()
                 else:
+                    self.last_reject_reason = entry.last_reason
                     ADMISSIONS_TOTAL.labels(
                         tenant_id=meta.tenant_id, decision="reject", reason=entry.last_reason
                     ).inc()
@@ -429,6 +507,7 @@ class TaskAwareAdmissionController:
                 self._pending.remove(entry)
             if not fut.done():
                 fut.cancel()
+            self.last_reject_reason = "queue_timeout"
             ADMISSIONS_TOTAL.labels(
                 tenant_id=meta.tenant_id, decision="reject", reason="queue_timeout"
             ).inc()
@@ -535,7 +614,7 @@ class TaskAwareAdmissionController:
             if avg_kv < 0.84:
                 self._clean_polls += 1
                 if self._clean_polls >= self._recovery_polls:
-                    step = 0.05 if avg_kv < 0.72 else 0.03
+                    step = 0.06 if avg_kv < 0.68 else (0.05 if avg_kv < 0.74 else 0.03)
                     self._alpha = min(self._alpha_max, self._alpha + step)
                     self._clean_polls = 0
             else:
@@ -658,18 +737,24 @@ class ThunderAgentSessionController:
     def _resolve_pod_snapshot(
         self, session_id: str, snapshots: Sequence[BackendSnapshot]
     ) -> BackendSnapshot | None:
-        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
-        if not healthy:
+        alive = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+        if not alive:
             return None
-        by_id = {s.backend_id: s for s in healthy}
+        by_id = {s.backend_id: s for s in alive}
         if self._origin_router is not None:
-            pod_id = self._origin_router.peek_origin(session_id, healthy)
-            return by_id.get(pod_id, healthy[0])
+            try:
+                pod_id = self._origin_router.peek_origin(session_id, alive)
+            except RuntimeError:
+                return None
+            return by_id.get(pod_id)
         sess = self._sessions.get(session_id)
         if sess is not None and sess.pod_id in by_id:
             return by_id[sess.pod_id]
+        accepting = [s for s in alive if s.health != BackendHealth.DRAINING]
+        if not accepting:
+            return None
         return min(
-            healthy,
+            accepting,
             key=lambda s: (s.kv_usage_ratio, s.running_requests + s.waiting_requests, s.backend_id),
         )
 
@@ -982,4 +1067,20 @@ class ThunderAgentSessionController:
             sess.working_set_blocks = max(
                 obs_blocks, sum(sess.active_req_blocks.values())
             )
+
+    def cancel_task(self, task_id: str) -> int:
+        """Abort queued and session entries for a cancelled task."""
+        cancelled = 0
+        kept: list[_ThunderPendingEntry] = []
+        for entry in self._pending:
+            if entry.meta.task_id == task_id or entry.meta.session_id == task_id:
+                if not entry.future.done():
+                    entry.future.set_result(False)
+                    self._clock.bump()
+                cancelled += 1
+            else:
+                kept.append(entry)
+        self._pending = kept
+        self._sessions.pop(task_id, None)
+        return cancelled
 

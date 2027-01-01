@@ -1,3 +1,4 @@
+import asyncio
 import uuid
 from collections.abc import AsyncIterator
 from typing import Any
@@ -62,6 +63,7 @@ def build_openai_proxy_router(
     clock: Clock,
     inferrer: SessionInferrer,
     tokenizer_fn: TokenizeFn | None = None,
+    enable_partial_prefix_resume: bool = False,
 ) -> APIRouter:
     """Create FastAPI router implementing OpenAI-compatible /v1/chat/completions."""
     router = APIRouter()
@@ -101,9 +103,7 @@ def build_openai_proxy_router(
         )
         prompt_text = _extract_prompt_text(payload)
         approx_tokens = max(1, len(prompt_text) // 4)
-        max_output_tokens = int(
-            payload.get("max_tokens") or payload.get("max_completion_tokens") or 256
-        )
+        raw_max_out = payload.get("max_tokens") or payload.get("max_completion_tokens")
         stream = bool(payload.get("stream", False))
 
         block_size = max(1, getattr(scheduler, "_block_size", 16))
@@ -128,6 +128,13 @@ def build_openai_proxy_router(
                 tokenizer_fn=tokenizer_fn,
             )
 
+        sys_prefix_hash = inferrer.compute_sys_prefix_hash(prefix_hashes)
+        max_output_tokens = (
+            int(raw_max_out)
+            if raw_max_out is not None
+            else inferrer.get_predicted_output_p75(tenant_id, sys_prefix_hash, default=256)
+        )
+
         request_id = str(headers.get("x-request-id") or f"req-{uuid.uuid4().hex[:12]}")
         task_id = str(headers.get("x-aip-task-id") or agent_meta.get("task_id") or session_id)
         node_id = str(headers.get("x-aip-node-id") or agent_meta.get("node_id") or request_id)
@@ -142,6 +149,12 @@ def build_openai_proxy_router(
             headers.get("x-aip-priority") or agent_meta.get("priority_class") or "standard"
         )
         expected_fanout = int(agent_meta.get("expected_fanout") or 0)
+        if expected_fanout == 0 and not explicit_session:
+            expected_fanout = inferrer.get_expected_fanout(tenant_id, sys_prefix_hash)
+        tool_queue_depth = max(
+            0,
+            int(headers.get("x-aip-tool-queue-depth") or agent_meta.get("tool_queue_depth") or 0),
+        )
         raw_comp_sibs = headers.get("x-aip-completed-siblings") or agent_meta.get(
             "completed_siblings"
         )
@@ -195,6 +208,7 @@ def build_openai_proxy_router(
             total_siblings=total_siblings,
             barrier_wait_ms=barrier_wait_ms,
             expected_tool_wait_ms=expected_tool_wait_ms,
+            tool_queue_depth=tool_queue_depth,
         )
 
         excluded_backends: set[str] = set()
@@ -270,7 +284,7 @@ def build_openai_proxy_router(
             assert stream_iter is not None
 
             async def sse_generator() -> AsyncIterator[bytes]:
-                nonlocal first_token_ms
+                nonlocal first_token_ms, lease, backend
                 cached_tokens = 0
                 generated = 0
                 preempted = 0
@@ -278,7 +292,33 @@ def build_openai_proxy_router(
                 saw_done = False
                 saw_tool_calls = False
                 success = True
+                client_aborted = False
                 err_msg: str | None = None
+                partial_text_parts: list[str] = []
+                active_stream = stream_iter
+
+                def _capture_chunk_text(raw: bytes) -> None:
+                    if not enable_partial_prefix_resume:
+                        return
+                    text_s = raw.decode("utf-8", errors="ignore")
+                    for line in text_s.splitlines():
+                        if not line.startswith("data: "):
+                            continue
+                        body_s = line[6:].strip()
+                        if not body_s or body_s == "[DONE]":
+                            continue
+                        try:
+                            obj = orjson.loads(body_s)
+                            chs = obj.get("choices") if isinstance(obj, dict) else None
+                            if isinstance(chs, list) and chs:
+                                delta = chs[0].get("delta") if isinstance(chs[0], dict) else None
+                                if isinstance(delta, dict) and isinstance(
+                                    delta.get("content"), str
+                                ):
+                                    partial_text_parts.append(delta["content"])
+                        except orjson.JSONDecodeError:
+                            pass
+
                 try:
                     if first_chunk is not None:
                         if first_chunk.is_first_token and first_token_ms is None:
@@ -287,6 +327,7 @@ def build_openai_proxy_router(
                         generated = max(generated, first_chunk.generated_tokens)
                         preempted = max(preempted, first_chunk.preempted_count)
                         recomputed = max(recomputed, first_chunk.recomputed_tokens)
+                        _capture_chunk_text(first_chunk.raw_bytes)
                         if (
                             b'"tool_calls"' in first_chunk.raw_bytes
                             or b'"finish_reason":"tool_calls"' in first_chunk.raw_bytes
@@ -298,60 +339,154 @@ def build_openai_proxy_router(
                             saw_done = True
                         yield first_chunk.raw_bytes
 
-                    async for chunk in stream_iter:
-                        if chunk.is_first_token and first_token_ms is None:
-                            first_token_ms = clock.now_ms()
-                        cached_tokens = max(cached_tokens, chunk.cached_prefix_tokens)
-                        generated = max(generated, chunk.generated_tokens)
-                        preempted = max(preempted, chunk.preempted_count)
-                        recomputed = max(recomputed, chunk.recomputed_tokens)
+                    try:
+                        async for chunk in active_stream:
+                            if await request.is_disconnected():
+                                client_aborted = True
+                                success = False
+                                err_msg = "client_disconnected"
+                                break
+                            if chunk.is_first_token and first_token_ms is None:
+                                first_token_ms = clock.now_ms()
+                            cached_tokens = max(cached_tokens, chunk.cached_prefix_tokens)
+                            generated = max(generated, chunk.generated_tokens)
+                            preempted = max(preempted, chunk.preempted_count)
+                            recomputed = max(recomputed, chunk.recomputed_tokens)
+                            if generated > 0 and generated % block_size == 0:
+                                scheduler.dag_tracker.update_inflight_decode_blocks(
+                                    task_id, request_id, approx_tokens + generated
+                                )
+                            _capture_chunk_text(chunk.raw_bytes)
+                            if (
+                                b'"tool_calls"' in chunk.raw_bytes
+                                or b'"finish_reason":"tool_calls"' in chunk.raw_bytes
+                            ):
+                                saw_tool_calls = True
+                            if chunk.is_finished and chunk.raw_bytes.startswith(b"data: [DONE]"):
+                                saw_done = True
+                            yield chunk.raw_bytes
+                    except Exception as mid_exc:
                         if (
-                            b'"tool_calls"' in chunk.raw_bytes
-                            or b'"finish_reason":"tool_calls"' in chunk.raw_bytes
+                            enable_partial_prefix_resume
+                            and _is_retryable_pre_token_error(mid_exc)
+                            and len(scheduler.backends) > len(excluded_backends) + 1
+                            and generated > 0
                         ):
-                            saw_tool_calls = True
-                        if chunk.is_finished and chunk.raw_bytes.startswith(b"data: [DONE]"):
-                            saw_done = True
-                        yield chunk.raw_bytes
-                    if not saw_done:
+                            excluded_backends.add(lease.backend_id)
+                            mid_fail = RequestOutcome(
+                                request_id=request_id,
+                                backend_id=lease.backend_id,
+                                success=False,
+                                prompt_tokens=approx_tokens,
+                                output_tokens=generated,
+                                error_message=str(mid_exc),
+                            )
+                            await scheduler.release_schedule(
+                                lease, mid_fail, is_terminal_node=False
+                            )
+                            resume_dec = await scheduler.acquire_schedule(
+                                meta, exclude_backends=excluded_backends
+                            )
+                            if not resume_dec.admitted or resume_dec.lease is None:
+                                raise
+                            lease = resume_dec.lease
+                            backend = scheduler.backends[lease.backend_id]
+                            try:
+                                base_obj = orjson.loads(forward_body)
+                            except orjson.JSONDecodeError:
+                                base_obj = {}
+                            partial_str = "".join(partial_text_parts)
+                            if isinstance(base_obj.get("messages"), list) and partial_str:
+                                msgs = list(base_obj["messages"])
+                                msgs.append({"role": "assistant", "content": partial_str})
+                                base_obj["messages"] = msgs
+                            remaining_out = max(1, max_output_tokens - generated)
+                            base_obj["max_tokens"] = remaining_out
+                            resume_req = BackendRequest(
+                                request_id=f"{request_id}-resume",
+                                raw_body=orjson.dumps(base_obj),
+                                prompt_tokens=approx_tokens + generated,
+                                max_output_tokens=remaining_out,
+                                prefix_block_hashes=prefix_hashes,
+                                stream=True,
+                            )
+                            async for chunk in backend.generate_stream(resume_req):
+                                if await request.is_disconnected():
+                                    client_aborted = True
+                                    success = False
+                                    err_msg = "client_disconnected"
+                                    break
+                                cached_tokens = max(cached_tokens, chunk.cached_prefix_tokens)
+                                generated += max(0, chunk.generated_tokens)
+                                preempted = max(preempted, chunk.preempted_count)
+                                recomputed = max(recomputed, chunk.recomputed_tokens)
+                                if chunk.is_finished and chunk.raw_bytes.startswith(
+                                    b"data: [DONE]"
+                                ):
+                                    saw_done = True
+                                yield chunk.raw_bytes
+                        else:
+                            raise
+
+                    if not saw_done and not client_aborted:
                         yield b"data: [DONE]\n\n"
+                except asyncio.CancelledError:
+                    client_aborted = True
+                    success = False
+                    err_msg = "client_cancelled"
+                    raise
                 except Exception as exc:
                     success = False
                     err_msg = str(exc)
                     raise
                 finally:
                     end_ms = clock.now_ms()
-                    if not explicit_session and success:
-                        inferrer.record_completion(
-                            session_id, has_tool_call=saw_tool_calls
+                    if client_aborted:
+                        await scheduler.cancel_task(
+                            task_id, reason=err_msg or "client_disconnected"
                         )
-                    ttft = (
-                        max(0.0, first_token_ms - now_ms)
-                        if first_token_ms is not None
-                        else max(0.0, end_ms - now_ms)
-                    )
-                    tpot = (
-                        max(0.0, (end_ms - first_token_ms) / max(1, generated - 1))
-                        if first_token_ms is not None and generated > 1
-                        else 0.0
-                    )
-                    outcome = RequestOutcome(
-                        request_id=request_id,
-                        backend_id=lease.backend_id,
-                        success=success,
-                        prompt_tokens=approx_tokens,
-                        cached_prefix_tokens=cached_tokens,
-                        output_tokens=generated,
-                        ttft_ms=ttft,
-                        tpot_ms=tpot,
-                        e2e_latency_ms=max(0.0, end_ms - now_ms),
-                        preempted_count=preempted,
-                        recomputed_tokens=recomputed,
-                        error_message=err_msg,
-                    )
-                    await scheduler.release_schedule(
-                        lease, outcome, is_terminal_node=is_terminal
-                    )
+                    else:
+                        if success and generated > 0:
+                            inferrer.observe_outcome(
+                                tenant_id=tenant_id,
+                                sys_prefix_hash=sys_prefix_hash,
+                                output_tokens=generated,
+                                observed_fanout=expected_fanout,
+                            )
+                        if not explicit_session and success:
+                            inferrer.record_completion(
+                                session_id,
+                                has_tool_call=saw_tool_calls,
+                                tenant_id=tenant_id,
+                                output_tokens=generated,
+                            )
+                        ttft = (
+                            max(0.0, first_token_ms - now_ms)
+                            if first_token_ms is not None
+                            else max(0.0, end_ms - now_ms)
+                        )
+                        tpot = (
+                            max(0.0, (end_ms - first_token_ms) / max(1, generated - 1))
+                            if first_token_ms is not None and generated > 1
+                            else 0.0
+                        )
+                        outcome = RequestOutcome(
+                            request_id=request_id,
+                            backend_id=lease.backend_id,
+                            success=success,
+                            prompt_tokens=approx_tokens,
+                            cached_prefix_tokens=cached_tokens,
+                            output_tokens=generated,
+                            ttft_ms=ttft,
+                            tpot_ms=tpot,
+                            e2e_latency_ms=max(0.0, end_ms - now_ms),
+                            preempted_count=preempted,
+                            recomputed_tokens=recomputed,
+                            error_message=err_msg,
+                        )
+                        await scheduler.release_schedule(
+                            lease, outcome, is_terminal_node=is_terminal
+                        )
 
             return StreamingResponse(
                 sse_generator(),
@@ -414,8 +549,20 @@ def build_openai_proxy_router(
                     raise HTTPException(status_code=502, detail=err_msg) from exc
             finally:
                 end_ms = clock.now_ms()
+                if success and generated > 0:
+                    inferrer.observe_outcome(
+                        tenant_id=tenant_id,
+                        sys_prefix_hash=sys_prefix_hash,
+                        output_tokens=generated,
+                        observed_fanout=expected_fanout,
+                    )
                 if not explicit_session and success:
-                    inferrer.record_completion(session_id, has_tool_call=saw_tool_calls)
+                    inferrer.record_completion(
+                        session_id,
+                        has_tool_call=saw_tool_calls,
+                        tenant_id=tenant_id,
+                        output_tokens=generated,
+                    )
                 e2e = max(0.0, end_ms - now_ms)
                 tpot = (e2e / generated) if generated > 0 else 0.0
                 outcome = RequestOutcome(

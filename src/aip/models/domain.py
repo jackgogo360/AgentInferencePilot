@@ -22,6 +22,7 @@ class TaskStatus(StrEnum):
     COMPLETED = "completed"
     REJECTED = "rejected"
     FAILED = "failed"
+    CANCELLED = "cancelled"
 
 
 class BackendHealth(StrEnum):
@@ -29,6 +30,7 @@ class BackendHealth(StrEnum):
 
     HEALTHY = "healthy"
     DEGRADED = "degraded"
+    DRAINING = "draining"
     UNHEALTHY = "unhealthy"
 
 
@@ -53,6 +55,7 @@ class InferenceRequestMeta(BaseModel):
     total_siblings: int = Field(default=0, ge=0)
     barrier_wait_ms: float = Field(default=0.0, ge=0.0)
     expected_tool_wait_ms: float = Field(default=0.0, ge=0.0)
+    tool_queue_depth: int = Field(default=0, ge=0)
 
 
 class TaskWorkingSet(BaseModel):
@@ -67,6 +70,7 @@ class TaskWorkingSet(BaseModel):
     predicted_peak_blocks: int = Field(default=0, ge=0)
     remaining_critical_turns: int = Field(default=1, ge=0)
     expected_tool_ready_ts_ms: float | None = None
+    offload_eligible: bool = False
     completed_siblings: int = Field(default=0, ge=0)
     total_siblings: int = Field(default=0, ge=0)
     barrier_pressure: float = Field(default=0.0, ge=0.0)

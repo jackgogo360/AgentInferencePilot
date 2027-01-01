@@ -27,16 +27,24 @@ MultiClaw / Claude Code / Trace Replayer
 
 ## 研发路线
 
-- **v0.1**：任务轨迹 Schema、闭环 DAG 回放、CPU 离散仿真（Paged KV + 抢占）与基础调度策略对比。
-- **v0.2**：对接真实 vLLM CPU，使用 `Qwen3-0.6B` 验证端到端多轮 Agent 推理链路。
-- **v0.3**：AIMD 自适应准入控制、多租户 DRR 公平性、故障注入与 Session Re-homing。
-- **v0.4**：多副本 GPU 压测、AgentX 轨迹回放与 Go (`llm-d-router` EPP) / Rust 数据面演进评估。
+- **v0.1（已完成）**：任务轨迹 Schema、闭环 DAG 回放、CPU 离散仿真（Paged KV + 抢占）与基础调度策略对比。
+- **v0.2（已完成）**：对接真实 vLLM CPU，使用 `Qwen3-0.6B` 验证端到端多轮 Agent 推理链路与 `--tokenizer-model` 对齐分块。
+- **v0.3（已完成）**：AIMD 自适应准入、多租户 DRR 公平性、精确 `KVBlockEvent` 同步、灰败慢节点熔断与半开探测、`DRAINING` 优雅摘流、DAG 级联取消及流式部分前缀恢复。
+- **v0.4（仿真/控制面已就绪，多卡 GPU 待测）**：
+  - Wave-Based 动态工作集预测与在线 EWMA 校准、`SessionInferrer` 在线分支扇出 / P75 输出预测、`tool_queue_depth` 预卸载提示与动态递归树 API；
+  - `AgentX` / OpenTelemetry 轨迹适配器、`TraceReplayer.run_n_lanes` 稳态多路复用与 `llm-d-inference-sim` 兼容本地集群脚本；
+  - GPU 集群实机压测与 Kubernetes / PD 分离部署留作最终生产验证阶段。
 
 ## 快速开始（开发环境）
 
 ```bash
-uv sync
-uv run pytest
-uv run ruff check src tests
+uv sync --dev
+uv run pytest -v
+uv run ruff check src tests scripts
 uv run mypy src
+
+# 运行仿真对比与 AgentX N-Lane 压测套件
+uv run python scripts/run_sim_suite.py --config configs/benchmarks/dag_vs_thunder_suite.yaml
+uv run python scripts/run_sim_suite.py --config configs/benchmarks/agentx_scale_suite.yaml
+uv run python scripts/run_sim_suite.py --config configs/benchmarks/chaos_failover_suite.yaml
 ```

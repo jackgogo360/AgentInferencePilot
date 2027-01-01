@@ -14,6 +14,9 @@ class TraceNode(BaseModel):
     prefix_reuse_tokens: int = Field(default=0, ge=0)
     output_tokens: int = Field(gt=0)
     think_or_tool_wait_ms: float = Field(default=0.0, ge=0.0)
+    external_block_hashes: list[int] | None = Field(default=None)
+    is_reasoning_heavy: bool = Field(default=False)
+    tool_resource_cost: float = Field(default=0.0, ge=0.0)
 
 
 class AgentTrace(BaseModel):

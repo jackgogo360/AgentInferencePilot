@@ -39,6 +39,8 @@ class RunSummary:
     scheduler_overhead_p50_ms: float
     scheduler_overhead_p99_ms: float
     jains_fairness_index: float
+    output_tokens_per_sec: float = 0.0
+    prompt_tokens_per_sec: float = 0.0
 
 
 def _percentile(values: list[float], pct: float) -> float:
@@ -116,6 +118,9 @@ def summarize_replay(
         tenant_slo_ok[tid] / cnt for tid, cnt in tenant_totals.items() if cnt > 0
     ]
     fairness = _jains_index(tenant_rates)
+    elapsed_sec = replay.elapsed_ms / 1000.0
+    out_toks_per_sec = (total_output / elapsed_sec) if elapsed_sec > 0.0 else 0.0
+    prompt_toks_per_sec = (total_prompt / elapsed_sec) if elapsed_sec > 0.0 else 0.0
 
     return RunSummary(
         workload=workload,
@@ -144,6 +149,8 @@ def summarize_replay(
         scheduler_overhead_p50_ms=_percentile(overhead_vals, 50.0),
         scheduler_overhead_p99_ms=_percentile(overhead_vals, 99.0),
         jains_fairness_index=fairness,
+        output_tokens_per_sec=out_toks_per_sec,
+        prompt_tokens_per_sec=prompt_toks_per_sec,
     )
 
 
@@ -175,13 +182,15 @@ def build_markdown_report(summaries: list[RunSummary]) -> str:
                 f"## Workload: `{workload}`",
                 "",
                 "| Policy | SLO Goodput | Reject Rate | KV Hit Rate | Preemptions | "
-                "TTFT P95 (ms) | Task JCT P95 (ms) | Jain Fairness | Sched Overhead P99 (ms) |",
-                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
+                "TTFT P95 (ms) | Task JCT P95 (ms) | Jain Fairness | Out Tok/s | "
+                "Sched Overhead P99 (ms) |",
+                "| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |",
             ]
         )
         for policy, runs in policy_map.items():
             preempt_mean = mean(float(r.preemptions_total) for r in runs)
             fair_mean = mean(r.jains_fairness_index for r in runs)
+            out_tps_mean = mean(r.output_tokens_per_sec for r in runs)
             oh_mean = mean(r.scheduler_overhead_p99_ms for r in runs)
             lines.append(
                 f"| `{policy}` | "
@@ -192,6 +201,7 @@ def build_markdown_report(summaries: list[RunSummary]) -> str:
                 f"{_fmt_ms([r.ttft_p95_ms for r in runs])} | "
                 f"{_fmt_ms([r.task_jct_p95_ms for r in runs])} | "
                 f"{fair_mean:.3f} | "
+                f"{out_tps_mean:.1f} | "
                 f"{oh_mean:.3f} |"
             )
         lines.append("")
@@ -235,6 +245,8 @@ def save_report(
             "scheduler_overhead_p50_ms": round(s.scheduler_overhead_p50_ms, 4),
             "scheduler_overhead_p99_ms": round(s.scheduler_overhead_p99_ms, 4),
             "jains_fairness_index": round(s.jains_fairness_index, 4),
+            "output_tokens_per_sec": round(s.output_tokens_per_sec, 3),
+            "prompt_tokens_per_sec": round(s.prompt_tokens_per_sec, 3),
         }
         for s in summaries
     ]
