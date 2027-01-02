@@ -9,7 +9,7 @@ import orjson
 from aip.clock import Clock, RealClock
 from aip.collector.kv_events import KVBlockEvent, KVEventKind
 from aip.interfaces import BackendCompletion, BackendRequest, StreamChunk
-from aip.models import BackendHealth, BackendSnapshot
+from aip.models import BackendHealth, BackendPoolRole, BackendSnapshot
 
 
 @dataclass(slots=True)
@@ -17,6 +17,8 @@ class DesSimConfig:
     """Configuration parameters for the Paged-KV Discrete Event Inference Simulator."""
 
     backend_id: str = "sim-0"
+    pool_role: BackendPoolRole = BackendPoolRole.COLOCATED
+    compute_scale: float = 1.0
     total_kv_blocks: int = 512
     block_size: int = 16
     max_num_seqs: int = 32
@@ -27,6 +29,8 @@ class DesSimConfig:
     decode_kv_coeff_ms: float = 0.0025
     step_interval_ms: float = 10.0
     offload_reload_ms_per_block: float = 0.0
+    kv_transfer_base_ms: float = 4.0
+    kv_transfer_ms_per_block: float = 0.35
 
 
 @dataclass(slots=True)
@@ -213,10 +217,11 @@ class DesSimBackend:
             state.recomputed_tokens += lost
             self._recomputed_tokens_total += lost
 
+        scale = max(0.25, self.cfg.compute_scale)
         miss_tokens = max(0, total_prompt_tokens - matched_blocks * self.cfg.block_size)
         prefill_ms = (
-            self.cfg.prefill_base_overhead_ms
-            + (miss_tokens / self.cfg.prefill_tokens_per_sec) * 1000.0
+            self.cfg.prefill_base_overhead_ms / scale
+            + (miss_tokens / (self.cfg.prefill_tokens_per_sec * scale)) * 1000.0
         )
         state.prefill_remaining_ms = prefill_ms
         state.prefill_done = False
@@ -259,11 +264,12 @@ class DesSimBackend:
     def _current_tpot_ms(self) -> float:
         batch = max(1, len(self._running))
         active_blocks = self._pinned_blocks_used()
+        scale = max(0.25, self.cfg.compute_scale)
         return (
             self.cfg.decode_base_step_ms
             + self.cfg.decode_batch_coeff_ms * (batch - 1)
             + self.cfg.decode_kv_coeff_ms * active_blocks
-        )
+        ) / scale
 
     def _ensure_loop_started(self) -> None:
         if self._loop_task is None or self._loop_task.done():
@@ -437,6 +443,8 @@ class DesSimBackend:
     async def generate_stream(self, req: BackendRequest) -> AsyncIterator[StreamChunk]:
         if self._health == BackendHealth.UNHEALTHY:
             raise RuntimeError(f"Backend {self.backend_id} is unhealthy")
+        if req.kv_transfer_ms > 0.0:
+            await self._clock.sleep_ms(req.kv_transfer_ms)
 
         state = _SimRequestState(
             req=req,
@@ -525,6 +533,8 @@ class DesSimBackend:
         return BackendSnapshot(
             backend_id=self.backend_id,
             health=self._health,
+            pool_role=self.cfg.pool_role,
+            compute_scale=self.cfg.compute_scale,
             total_kv_blocks=self.cfg.total_kv_blocks,
             used_kv_blocks=self._pinned_blocks_used(),
             running_requests=len(self._running),
@@ -537,6 +547,44 @@ class DesSimBackend:
             avg_ttft_ms=avg_ttft,
             avg_tpot_ms=avg_tpot,
         )
+
+    async def receive_transferred_kv(
+        self,
+        block_hashes: list[int],
+        *,
+        source_backend_id: str | None = None,
+        transfer_ms: float = 0.0,
+    ) -> int:
+        """Install KV prefix blocks transferred from a remote Prefill replica."""
+        _ = source_backend_id
+        if transfer_ms > 0.0:
+            await self._clock.sleep_ms(transfer_ms)
+        if not block_hashes:
+            return 0
+        installed = 0
+        stored_hashes: list[int] = []
+        now_ms = self._clock.now_ms()
+        for h in block_hashes:
+            if h in self._kv_pool:
+                self._kv_pool.move_to_end(h)
+                installed += 1
+                continue
+            if not self._ensure_free_capacity(1):
+                break
+            self._kv_pool[h] = _CachedKVBlock(block_hash=h, ref_count=0)
+            self._kv_pool.move_to_end(h)
+            stored_hashes.append(h)
+            installed += 1
+        if stored_hashes:
+            self._kv_events.append(
+                KVBlockEvent(
+                    backend_id=self.backend_id,
+                    event_kind=KVEventKind.BLOCK_STORED,
+                    block_hashes=stored_hashes,
+                    timestamp_ms=now_ms,
+                )
+            )
+        return installed
 
     async def health_check(self) -> bool:
         return self._health != BackendHealth.UNHEALTHY

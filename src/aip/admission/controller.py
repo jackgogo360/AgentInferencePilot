@@ -1,6 +1,6 @@
 import asyncio
 import math
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -112,6 +112,7 @@ class TaskAwareAdmissionController:
         max_tenant_kv_share: float = 0.75,
         enable_tool_wait_offload_hint: bool = True,
         offload_tool_wait_threshold_ms: float = 1_500.0,
+        remote_reserved_lookup: Callable[[], int] | None = None,
     ) -> None:
         self._dag_tracker = dag_tracker
         self._clock: Clock = clock or RealClock()
@@ -129,6 +130,8 @@ class TaskAwareAdmissionController:
         self._max_tenant_kv_share = max(0.1, min(1.0, max_tenant_kv_share))
         self._enable_tool_wait_offload_hint = enable_tool_wait_offload_hint
         self._offload_tool_wait_threshold_ms = max(0.0, offload_tool_wait_threshold_ms)
+        self._remote_reserved_lookup = remote_reserved_lookup
+        self._remote_reserved_blocks = 0
 
         self._clean_polls = 0
         self._pending: list[_PendingEntry] = []
@@ -140,6 +143,10 @@ class TaskAwareAdmissionController:
         self._ewma_prefill_ms = 60.0
         self.last_reject_reason: str = "admission_rejected"
         ADMISSION_WATERMARK_ALPHA.set(self._alpha)
+
+    def set_remote_reserved_blocks(self, blocks: int) -> None:
+        """Update cached KV block reservation count held by peer control planes."""
+        self._remote_reserved_blocks = max(0, blocks)
 
     @property
     def watermark_alpha(self) -> float:
@@ -234,12 +241,23 @@ class TaskAwareAdmissionController:
         if not healthy:
             return False
 
+        remote_reserved = (
+            max(0, int(self._remote_reserved_lookup()))
+            if self._remote_reserved_lookup is not None
+            else self._remote_reserved_blocks
+        )
         total_capacity = sum(s.total_kv_blocks for s in healthy)
         budget = self._alpha * total_capacity
         inflight_predicted = (
-            self._dag_tracker.get_inflight_predicted_blocks() + self._provisional_blocks
+            self._dag_tracker.get_inflight_predicted_blocks()
+            + self._provisional_blocks
+            + remote_reserved
         )
-        observed_used = sum(s.used_kv_blocks for s in healthy) + self._provisional_blocks
+        observed_used = (
+            sum(s.used_kv_blocks for s in healthy)
+            + self._provisional_blocks
+            + remote_reserved
+        )
         total_waiting = sum(s.waiting_requests for s in healthy)
         phys_ratio = observed_used / total_capacity
 
@@ -248,6 +266,7 @@ class TaskAwareAdmissionController:
         if (
             self._dag_tracker.get_inflight_task_count() == 0
             and self._provisional_blocks == 0
+            and remote_reserved == 0
             and working_set.predicted_peak_blocks <= total_capacity
         ):
             return True

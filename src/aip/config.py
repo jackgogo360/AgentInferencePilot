@@ -73,3 +73,23 @@ class AIPSettings(BaseSettings):
     # Pre-tool KV offload/prefetch hints and wave calibration
     enable_tool_wait_offload_hint: bool = True
     offload_tool_wait_threshold_ms: float = Field(default=1_500.0, ge=0.0)
+
+    # Disaggregated Prefill-Decode (P/D) and heterogeneous routing
+    enable_pd_disaggregation: bool = False
+    kv_transfer_base_ms: float = Field(default=4.0, ge=0.0)
+    kv_transfer_ms_per_block: float = Field(default=0.35, ge=0.0)
+    backend_roles: dict[str, str] = Field(default_factory=dict)
+    backend_compute_scales: dict[str, float] = Field(default_factory=dict)
+
+    # Kubernetes EndpointSlice cluster discovery
+    discovery_mode: str = Field(default="static", pattern=r"^(static|k8s_endpointslice)$")
+    k8s_namespace: str = "default"
+    k8s_service_name: str = ""
+    k8s_label_selector: str = ""
+    k8s_api_server: str = ""
+    discovery_poll_interval_ms: int = Field(default=2_000, ge=100)
+
+    # Multi-control-plane shared state synchronization
+    shared_state_backend: str = Field(default="memory", pattern=r"^(memory|redis)$")
+    redis_url: str = "redis://127.0.0.1:6379/0"
+    control_plane_id: str = ""

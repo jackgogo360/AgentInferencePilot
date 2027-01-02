@@ -1,0 +1,40 @@
+# Configuration template for multi-GPU vLLM cluster verification (4x GPU / P-D split).
+# Start AIP proxy with:
+#   uv run aip --config configs/benchmarks/gpu_cluster_suite.yaml
+host: 0.0.0.0
+port: 8080
+policy: task_aware_full
+admission_mode: strict_slo
+backend_type: http
+backend_urls:
+  - http://vllm-prefill-0:8000
+  - http://vllm-decode-0:8000
+  - http://vllm-decode-1:8000
+  - http://vllm-decode-2:8000
+default_backend_kv_blocks: 4096
+kv_block_size_tokens: 16
+kv_watermark_init: 0.88
+kv_watermark_min: 0.68
+kv_watermark_max: 0.94
+max_backend_inflight: 16
+enable_tool_wait_backfill: true
+enable_gray_circuit_breaker: true
+enable_pd_disaggregation: true
+kv_transfer_base_ms: 3.5
+kv_transfer_ms_per_block: 0.15
+backend_roles:
+  vllm-0: prefill
+  vllm-1: decode
+  vllm-2: decode
+  vllm-3: decode
+backend_compute_scales:
+  vllm-0: 2.0
+  vllm-1: 1.0
+  vllm-2: 1.0
+  vllm-3: 1.0
+discovery_mode: k8s_endpointslice
+k8s_namespace: default
+k8s_service_name: vllm-workers
+discovery_poll_interval_ms: 2000
+shared_state_backend: redis
+redis_url: redis://redis:6379/0

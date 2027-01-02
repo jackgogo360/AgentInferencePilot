@@ -1,0 +1,14 @@
+global:
+  scrape_interval: 5s
+  evaluation_interval: 5s
+
+scrape_configs:
+  - job_name: "agent-inference-pilot"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["aip-proxy-1:8080", "aip-proxy-2:8080"]
+
+  - job_name: "vllm-workers"
+    metrics_path: "/metrics"
+    static_configs:
+      - targets: ["vllm-prefill-0:8000", "vllm-decode-0:8000", "vllm-decode-1:8000"]
