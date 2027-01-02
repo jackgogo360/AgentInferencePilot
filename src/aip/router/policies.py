@@ -3,7 +3,13 @@ from collections import OrderedDict
 from collections.abc import Callable, Sequence
 
 from aip.clock import Clock, RealClock
-from aip.models import BackendHealth, BackendSnapshot, InferenceRequestMeta, RequestOutcome
+from aip.models import (
+    BackendHealth,
+    BackendPoolRole,
+    BackendSnapshot,
+    InferenceRequestMeta,
+    RequestOutcome,
+)
 
 
 class RoundRobinRouter:
@@ -86,6 +92,10 @@ class CacheAwareRouter:
         fanout_spill_penalty: float = 4000.0,
         session_affinity_bonus: float = 256.0,
         queued_lookup: Callable[[str], int] | None = None,
+        enable_pd_disaggregation: bool = False,
+        kv_transfer_base_ms: float = 4.0,
+        kv_transfer_ms_per_block: float = 0.35,
+        kv_transfer_cost_weight: float = 20.0,
     ) -> None:
         self._block_size = block_size
         self._clock: Clock = clock or RealClock()
@@ -100,6 +110,10 @@ class CacheAwareRouter:
         self._fanout_spill_penalty = fanout_spill_penalty
         self._session_bonus = session_affinity_bonus
         self._queued_lookup = queued_lookup
+        self._enable_pd_disaggregation = enable_pd_disaggregation
+        self._kv_transfer_base_ms = max(0.0, kv_transfer_base_ms)
+        self._kv_transfer_ms_per_block = max(0.0, kv_transfer_ms_per_block)
+        self._w_transfer = max(0.0, kv_transfer_cost_weight)
 
         # block_hash -> dict[backend_id, last_seen_ts_ms]
         self._prefix_index: OrderedDict[int, dict[str, float]] = OrderedDict()
@@ -137,8 +151,9 @@ class CacheAwareRouter:
         matched_tokens = hits * self._block_size
         miss_tokens = max(0, meta.prompt_token_count - matched_tokens)
 
-        prefill_cost = self._w_prefill * miss_tokens
-        decode_cost = self._w_decode * snap.active_decode_tokens
+        scale = max(0.25, snap.compute_scale)
+        prefill_cost = (self._w_prefill * miss_tokens) / scale
+        decode_cost = (self._w_decode * snap.active_decode_tokens) / scale
         gate_queued = self._queued_lookup(snap.backend_id) if self._queued_lookup else 0
         effective_queue = max(
             snap.running_requests + snap.waiting_requests,
@@ -189,13 +204,97 @@ class CacheAwareRouter:
             - pin_bonus
         )
 
-    def select_backend(
+    def estimate_kv_transfer_ms(self, prompt_tokens: int) -> float:
+        prompt_blocks = max(1, math.ceil(max(0, prompt_tokens) / self._block_size))
+        return self._kv_transfer_base_ms + self._kv_transfer_ms_per_block * prompt_blocks
+
+    def _score_pd_prefill(
         self,
         meta: InferenceRequestMeta,
+        snap: BackendSnapshot,
+        now_ms: float,
+    ) -> float:
+        hits = self._count_prefix_hits(meta.prefix_block_hashes, snap.backend_id, now_ms)
+        matched_tokens = hits * self._block_size
+        miss_tokens = max(0, meta.prompt_token_count - matched_tokens)
+        scale = max(0.25, snap.compute_scale)
+        prefill_cost = (self._w_prefill * miss_tokens) / scale
+
+        gate_queued = self._queued_lookup(snap.backend_id) if self._queued_lookup else 0
+        effective_queue = max(
+            snap.running_requests + snap.waiting_requests,
+            self._backend_inflight.get(snap.backend_id, 0),
+        )
+        queue_overload = max(0, effective_queue - 6)
+        queue_cost = (
+            self._w_queue * effective_queue
+            + 250.0 * (queue_overload**2)
+            + 600.0 * gate_queued
+        )
+        kv_excess = max(0.0, snap.kv_usage_ratio - 0.72)
+        kv_penalty = self._w_kv * (math.exp(8.0 * kv_excess) - 1.0)
+        return prefill_cost + queue_cost + kv_penalty
+
+    def _score_pd_decode(
+        self,
+        meta: InferenceRequestMeta,
+        snap: BackendSnapshot,
+        now_ms: float,
+    ) -> float:
+        scale = max(0.25, snap.compute_scale)
+        decode_cost = (self._w_decode * snap.active_decode_tokens) / scale
+        gate_queued = self._queued_lookup(snap.backend_id) if self._queued_lookup else 0
+        effective_queue = max(
+            snap.running_requests + snap.waiting_requests,
+            self._backend_inflight.get(snap.backend_id, 0),
+        )
+        queue_overload = max(0, effective_queue - 6)
+        queue_cost = (
+            self._w_queue * effective_queue
+            + 250.0 * (queue_overload**2)
+            + 600.0 * gate_queued
+        )
+        est_blocks = max(
+            1, math.ceil((meta.prompt_token_count + meta.max_output_tokens) / self._block_size)
+        )
+        kv_excess = max(0.0, snap.kv_usage_ratio - 0.72)
+        projected_kv = (snap.used_kv_blocks + est_blocks) / snap.total_kv_blocks
+        projected_excess = max(0.0, projected_kv - 0.80)
+        kv_penalty = self._w_kv * (
+            (math.exp(8.0 * kv_excess) - 1.0) + (math.exp(10.0 * projected_excess) - 1.0)
+        )
+        active_branches = self._task_branches.get(meta.task_id, {}).get(snap.backend_id, 0)
+        fanout_penalty = 0.0
+        if active_branches >= self._fanout_cap or (
+            active_branches > 0 and snap.kv_usage_ratio >= 0.78
+        ):
+            overflow = max(1, active_branches - self._fanout_cap + 1)
+            fanout_penalty = self._fanout_spill_penalty * overflow
+        pin_bonus = (
+            self._session_bonus
+            if self._session_pins.get(meta.session_id) == snap.backend_id
+            else 0.0
+        )
+        return decode_cost + queue_cost + kv_penalty + fanout_penalty - pin_bonus
+
+    def set_session_pin(self, session_id: str, backend_id: str) -> None:
+        self._session_pins[session_id] = backend_id
+
+    def get_session_pin(self, session_id: str) -> str | None:
+        return self._session_pins.get(session_id)
+
+    def _eligible_snapshots(
+        self,
         snapshots: Sequence[BackendSnapshot],
         exclude_backends: set[str] | None = None,
-    ) -> str:
-        healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
+    ) -> list[BackendSnapshot]:
+        healthy = [
+            s
+            for s in snapshots
+            if s.health not in (BackendHealth.UNHEALTHY, BackendHealth.DRAINING)
+        ]
+        if not healthy:
+            healthy = [s for s in snapshots if s.health != BackendHealth.UNHEALTHY]
         if not healthy:
             raise RuntimeError("No healthy backend available for routing")
         candidates = (
@@ -203,14 +302,108 @@ class CacheAwareRouter:
             if exclude_backends
             else healthy
         )
-        if not candidates:
-            candidates = healthy
+        return candidates if candidates else healthy
+
+    def select_backend(
+        self,
+        meta: InferenceRequestMeta,
+        snapshots: Sequence[BackendSnapshot],
+        exclude_backends: set[str] | None = None,
+    ) -> str:
+        candidates = self._eligible_snapshots(snapshots, exclude_backends)
+        colocated_or_decode = [
+            s
+            for s in candidates
+            if s.pool_role in (BackendPoolRole.COLOCATED, BackendPoolRole.DECODE)
+        ]
+        if colocated_or_decode:
+            candidates = colocated_or_decode
         now_ms = self._clock.now_ms()
         chosen = min(
             candidates,
             key=lambda s: (self.score_backend(meta, s, now_ms), s.backend_id),
         )
         return chosen.backend_id
+
+    def select_pd_pair(
+        self,
+        meta: InferenceRequestMeta,
+        snapshots: Sequence[BackendSnapshot],
+        exclude_backends: set[str] | None = None,
+    ) -> tuple[str | None, str, float]:
+        """Select either a direct backend or a (prefill, decode) pair with transfer ms."""
+        candidates = self._eligible_snapshots(snapshots, exclude_backends)
+        colocated = [s for s in candidates if s.pool_role == BackendPoolRole.COLOCATED]
+        prefill_pool = [s for s in candidates if s.pool_role == BackendPoolRole.PREFILL]
+        decode_pool = [s for s in candidates if s.pool_role == BackendPoolRole.DECODE]
+
+        if (
+            not self._enable_pd_disaggregation
+            or not prefill_pool
+            or not (decode_pool or colocated)
+        ):
+            direct_id = self.select_backend(meta, candidates, exclude_backends=None)
+            return None, direct_id, 0.0
+
+        now_ms = self._clock.now_ms()
+        decode_candidates = decode_pool if decode_pool else colocated
+        best_choice: tuple[float, str, str, str | None, str, float] | None = None
+
+        for snap in colocated:
+            score = self.score_backend(meta, snap, now_ms)
+            cand: tuple[float, str, str, str | None, str, float] = (
+                score,
+                snap.backend_id,
+                "",
+                None,
+                snap.backend_id,
+                0.0,
+            )
+            if best_choice is None or cand < best_choice:
+                best_choice = cand
+
+        for d in decode_candidates:
+            if d.pool_role == BackendPoolRole.DECODE:
+                hits = self._count_prefix_hits(meta.prefix_block_hashes, d.backend_id, now_ms)
+                miss_on_d = max(0, meta.prompt_token_count - hits * self._block_size)
+                if miss_on_d <= self._block_size * 2:
+                    score = self.score_backend(meta, d, now_ms)
+                    direct_cand: tuple[float, str, str, str | None, str, float] = (
+                        score,
+                        d.backend_id,
+                        "",
+                        None,
+                        d.backend_id,
+                        0.0,
+                    )
+                    if best_choice is None or direct_cand < best_choice:
+                        best_choice = direct_cand
+
+        transfer_ms = self.estimate_kv_transfer_ms(meta.prompt_token_count)
+        transfer_cost = self._w_transfer * transfer_ms
+        for p in prefill_pool:
+            p_score = self._score_pd_prefill(meta, p, now_ms)
+            for d in decode_candidates:
+                if d.backend_id == p.backend_id:
+                    continue
+                d_score = self._score_pd_decode(meta, d, now_ms)
+                total = p_score + transfer_cost + d_score
+                pair_cand: tuple[float, str, str, str | None, str, float] = (
+                    total,
+                    d.backend_id,
+                    p.backend_id,
+                    p.backend_id,
+                    d.backend_id,
+                    transfer_ms,
+                )
+                if best_choice is None or pair_cand < best_choice:
+                    best_choice = pair_cand
+
+        if best_choice is None:
+            direct_id = self.select_backend(meta, candidates, exclude_backends=None)
+            return None, direct_id, 0.0
+        _, _, _, prefill_id, decode_id, est_transfer_ms = best_choice
+        return prefill_id, decode_id, est_transfer_ms
 
     def on_request_dispatched(self, meta: InferenceRequestMeta, backend_id: str) -> None:
         now_ms = self._clock.now_ms()

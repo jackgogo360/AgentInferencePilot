@@ -223,6 +223,52 @@ def build_openai_proxy_router(
 
         lease = decision.lease
         backend = scheduler.backends[lease.backend_id]
+
+        async def _run_disaggregated_prefill(active_lease: Any, target_backend: Any) -> float:
+            prefill_id = getattr(active_lease, "prefill_backend_id", None)
+            if (
+                not prefill_id
+                or prefill_id == active_lease.backend_id
+                or prefill_id not in scheduler.backends
+            ):
+                return 0.0
+            prefill_backend = scheduler.backends[prefill_id]
+            try:
+                req_dict = orjson.loads(forward_body)
+                if not isinstance(req_dict, dict):
+                    req_dict = {}
+            except orjson.JSONDecodeError:
+                req_dict = {}
+            prefill_payload = {
+                **req_dict,
+                "max_tokens": 1,
+                "stream": False,
+            }
+            prefill_req = BackendRequest(
+                request_id=f"{request_id}:prefill",
+                raw_body=orjson.dumps(prefill_payload),
+                prompt_tokens=approx_tokens,
+                max_output_tokens=1,
+                prefix_block_hashes=prefix_hashes,
+                stream=False,
+                extra_headers={
+                    "X-AIP-Pool-Role": "prefill",
+                    "X-AIP-Decode-Target": active_lease.backend_id,
+                },
+            )
+            await prefill_backend.complete(prefill_req)
+            recv_kv = getattr(target_backend, "receive_transferred_kv", None)
+            transfer_ms = float(getattr(active_lease, "estimated_kv_transfer_ms", 0.0))
+            if callable(recv_kv):
+                await recv_kv(
+                    prefix_hashes,
+                    source_backend_id=prefill_id,
+                    transfer_ms=transfer_ms,
+                )
+                return 0.0
+            return transfer_ms
+
+        residual_transfer_ms = await _run_disaggregated_prefill(lease, backend)
         backend_req = BackendRequest(
             request_id=request_id,
             raw_body=forward_body,
@@ -230,6 +276,8 @@ def build_openai_proxy_router(
             max_output_tokens=max_output_tokens,
             prefix_block_hashes=prefix_hashes,
             stream=stream,
+            remote_kv_source=lease.prefill_backend_id,
+            kv_transfer_ms=residual_transfer_ms,
         )
 
         if stream:
@@ -488,14 +536,18 @@ def build_openai_proxy_router(
                             lease, outcome, is_terminal_node=is_terminal
                         )
 
+            stream_headers = {
+                "X-AIP-Backend-Id": lease.backend_id,
+                "X-AIP-Task-Id": task_id,
+                "X-AIP-Session-Id": session_id,
+            }
+            if lease.prefill_backend_id:
+                stream_headers["X-AIP-Prefill-Backend"] = lease.prefill_backend_id
+
             return StreamingResponse(
                 sse_generator(),
                 media_type="text/event-stream",
-                headers={
-                    "X-AIP-Backend-Id": lease.backend_id,
-                    "X-AIP-Task-Id": task_id,
-                    "X-AIP-Session-Id": session_id,
-                },
+                headers=stream_headers,
             )
 
         # Non-streaming OpenAI chat completion pass-through with single pre-token failover retry
@@ -591,17 +643,32 @@ def build_openai_proxy_router(
                 if retry_dec.admitted and retry_dec.lease is not None:
                     lease = retry_dec.lease
                     backend = scheduler.backends[lease.backend_id]
+                    residual_transfer_ms = await _run_disaggregated_prefill(lease, backend)
+                    backend_req = BackendRequest(
+                        request_id=request_id,
+                        raw_body=forward_body,
+                        prompt_tokens=approx_tokens,
+                        max_output_tokens=max_output_tokens,
+                        prefix_block_hashes=prefix_hashes,
+                        stream=stream,
+                        remote_kv_source=lease.prefill_backend_id,
+                        kv_transfer_ms=residual_transfer_ms,
+                    )
                     continue
                 raise HTTPException(status_code=502, detail=err_msg or "No healthy backup backend")
+
+        resp_headers = {
+            "X-AIP-Backend-Id": lease.backend_id,
+            "X-AIP-Task-Id": task_id,
+            "X-AIP-Session-Id": session_id,
+        }
+        if lease.prefill_backend_id:
+            resp_headers["X-AIP-Prefill-Backend"] = lease.prefill_backend_id
 
         return Response(
             content=resp_bytes,
             media_type="application/json",
-            headers={
-                "X-AIP-Backend-Id": lease.backend_id,
-                "X-AIP-Task-Id": task_id,
-                "X-AIP-Session-Id": session_id,
-            },
+            headers=resp_headers,
         )
 
     return router

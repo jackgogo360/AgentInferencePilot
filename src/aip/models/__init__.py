@@ -1,5 +1,6 @@
 from aip.models.domain import (
     BackendHealth,
+    BackendPoolRole,
     BackendSnapshot,
     DispatchLease,
     InferenceRequestMeta,
@@ -14,6 +15,7 @@ from aip.models.trace import AgentTrace, TraceEvent, TraceNode
 __all__ = [
     "AgentTrace",
     "BackendHealth",
+    "BackendPoolRole",
     "BackendSnapshot",
     "DispatchLease",
     "InferenceRequestMeta",

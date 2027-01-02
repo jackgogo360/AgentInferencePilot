@@ -20,6 +20,7 @@ from aip.chaos import ChaosSchedule, FaultInjectingBackend
 from aip.clock import VirtualClock
 from aip.config import AdmissionMode, AIPSettings, PolicyKind
 from aip.interfaces import InferenceBackend
+from aip.models import BackendPoolRole
 from aip.scheduler import build_scheduler_for_policy
 
 
@@ -51,13 +52,26 @@ async def run_single_experiment(
     block_size = int(cluster.get("block_size", 16))
     num_backends = int(cluster.get("num_backends", 2))
     chaos_cfg: dict[str, Any] = cfg_dict.get("chaos", {}) or {}
+    pool_roles: dict[str, str] = {
+        str(k): str(v) for k, v in (cluster.get("pool_roles") or {}).items()
+    }
+    compute_scales: dict[str, float] = {
+        str(k): float(v) for k, v in (cluster.get("compute_scales") or {}).items()
+    }
+    kv_xfer_base_ms = float(cfg_dict.get("kv_transfer_base_ms", 4.0))
+    kv_xfer_ms_per_block = float(cfg_dict.get("kv_transfer_ms_per_block", 0.35))
 
     backends: dict[str, InferenceBackend] = {}
     for idx in range(num_backends):
         bid = f"sim-{idx}"
+        raw_role = pool_roles.get(bid, "colocated").strip().lower()
+        role = BackendPoolRole(raw_role)
+        scale = max(0.25, compute_scales.get(bid, 1.0))
         inner: InferenceBackend = DesSimBackend(
             DesSimConfig(
                 backend_id=bid,
+                pool_role=role,
+                compute_scale=scale,
                 total_kv_blocks=int(cluster.get("total_kv_blocks_per_backend", 640)),
                 block_size=block_size,
                 max_num_seqs=int(cluster.get("max_num_seqs", 24)),
@@ -65,6 +79,8 @@ async def run_single_experiment(
                 decode_base_step_ms=float(cluster.get("decode_base_step_ms", 8.0)),
                 decode_batch_coeff_ms=float(cluster.get("decode_batch_coeff_ms", 0.45)),
                 decode_kv_coeff_ms=float(cluster.get("decode_kv_coeff_ms", 0.004)),
+                kv_transfer_base_ms=kv_xfer_base_ms,
+                kv_transfer_ms_per_block=kv_xfer_ms_per_block,
             ),
             clock=clock,
         )
@@ -90,6 +106,11 @@ async def run_single_experiment(
         kv_block_size_tokens=block_size,
         max_backend_inflight=int(cfg_dict.get("max_backend_inflight", 6)),
         enable_tool_wait_backfill=bool(cfg_dict.get("enable_tool_wait_backfill", True)),
+        enable_pd_disaggregation=bool(cfg_dict.get("enable_pd_disaggregation", False)),
+        kv_transfer_base_ms=kv_xfer_base_ms,
+        kv_transfer_ms_per_block=kv_xfer_ms_per_block,
+        backend_roles=pool_roles,
+        backend_compute_scales=compute_scales,
     )
     tenant_weights = {
         str(k): float(v) for k, v in cfg_dict.get("tenant_weights", {}).items()

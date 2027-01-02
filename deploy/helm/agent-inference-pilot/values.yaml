@@ -1,0 +1,31 @@
+replicaCount: 2
+
+image:
+  repository: ghcr.io/jackgogo360/agent-inference-pilot
+  tag: "0.4.0"
+  pullPolicy: IfNotPresent
+
+service:
+  type: ClusterIP
+  port: 8080
+
+config:
+  policy: task_aware_full
+  admissionMode: strict_slo
+  backendType: http
+  enablePdDisaggregation: true
+  kvTransferBaseMs: 3.5
+  kvTransferMsPerBlock: 0.15
+  discoveryMode: k8s_endpointslice
+  k8sNamespace: default
+  k8sServiceName: vllm-workers
+  sharedStateBackend: redis
+  redisUrl: redis://redis-master:6379/0
+
+resources:
+  requests:
+    cpu: 500m
+    memory: 512Mi
+  limits:
+    cpu: 2000m
+    memory: 2Gi

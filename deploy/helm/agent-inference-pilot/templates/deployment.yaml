@@ -1,0 +1,61 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ .Release.Name }}-aip
+  labels:
+    app.kubernetes.io/name: agent-inference-pilot
+spec:
+  replicas: {{ .Values.replicaCount }}
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: agent-inference-pilot
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: agent-inference-pilot
+    spec:
+      serviceAccountName: {{ .Release.Name }}-aip
+      containers:
+        - name: proxy
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          ports:
+            - name: http
+              containerPort: 8080
+          env:
+            - name: AIP_CONTROL_PLANE_ID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.name
+            - name: AIP_POLICY
+              value: {{ .Values.config.policy | quote }}
+            - name: AIP_ADMISSION_MODE
+              value: {{ .Values.config.admissionMode | quote }}
+            - name: AIP_BACKEND_TYPE
+              value: {{ .Values.config.backendType | quote }}
+            - name: AIP_ENABLE_PD_DISAGGREGATION
+              value: {{ .Values.config.enablePdDisaggregation | quote }}
+            - name: AIP_DISCOVERY_MODE
+              value: {{ .Values.config.discoveryMode | quote }}
+            - name: AIP_K8S_NAMESPACE
+              value: {{ .Values.config.k8sNamespace | quote }}
+            - name: AIP_K8S_SERVICE_NAME
+              value: {{ .Values.config.k8sServiceName | quote }}
+            - name: AIP_SHARED_STATE_BACKEND
+              value: {{ .Values.config.sharedStateBackend | quote }}
+            - name: AIP_REDIS_URL
+              value: {{ .Values.config.redisUrl | quote }}
+          readinessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 5
+            periodSeconds: 5
+          livenessProbe:
+            httpGet:
+              path: /healthz
+              port: http
+            initialDelaySeconds: 10
+            periodSeconds: 10
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}

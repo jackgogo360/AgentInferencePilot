@@ -350,14 +350,6 @@ class TraceReplayer:
 
                 for attempt in range(2):
                     backend = self._scheduler.backends[lease.backend_id]
-                    backend_req = BackendRequest(
-                        request_id=req_id,
-                        raw_body=b"{}",
-                        prompt_tokens=node.prompt_tokens,
-                        max_output_tokens=node.output_tokens,
-                        prefix_block_hashes=hashes,
-                        stream=True,
-                    )
                     first_tok_ms = None
                     cached_tok = 0
                     out_tok = 0
@@ -366,6 +358,42 @@ class TraceReplayer:
                     ok = True
                     err = None
                     try:
+                        transfer_residual_ms = 0.0
+                        if (
+                            lease.prefill_backend_id is not None
+                            and lease.prefill_backend_id != lease.backend_id
+                            and lease.prefill_backend_id in self._scheduler.backends
+                        ):
+                            prefill_backend = self._scheduler.backends[lease.prefill_backend_id]
+                            prefill_req = BackendRequest(
+                                request_id=f"{req_id}:prefill",
+                                raw_body=b"{}",
+                                prompt_tokens=node.prompt_tokens,
+                                max_output_tokens=1,
+                                prefix_block_hashes=hashes,
+                                stream=False,
+                            )
+                            await prefill_backend.complete(prefill_req)
+                            recv_kv = getattr(backend, "receive_transferred_kv", None)
+                            if callable(recv_kv):
+                                await recv_kv(
+                                    hashes,
+                                    source_backend_id=lease.prefill_backend_id,
+                                    transfer_ms=lease.estimated_kv_transfer_ms,
+                                )
+                            else:
+                                transfer_residual_ms = lease.estimated_kv_transfer_ms
+
+                        backend_req = BackendRequest(
+                            request_id=req_id,
+                            raw_body=b"{}",
+                            prompt_tokens=node.prompt_tokens,
+                            max_output_tokens=node.output_tokens,
+                            prefix_block_hashes=hashes,
+                            stream=True,
+                            remote_kv_source=lease.prefill_backend_id,
+                            kv_transfer_ms=transfer_residual_ms,
+                        )
                         async for chunk in backend.generate_stream(backend_req):
                             if cascade_aborted:
                                 ok = False

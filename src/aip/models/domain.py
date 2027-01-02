@@ -76,11 +76,21 @@ class TaskWorkingSet(BaseModel):
     barrier_pressure: float = Field(default=0.0, ge=0.0)
 
 
+class BackendPoolRole(StrEnum):
+    """Execution pool role for homogeneous or disaggregated P/D backends."""
+
+    COLOCATED = "colocated"
+    PREFILL = "prefill"
+    DECODE = "decode"
+
+
 class BackendSnapshot(BaseModel):
     """Point-in-time capacity and telemetry snapshot from an inference backend."""
 
     backend_id: str
     health: BackendHealth = BackendHealth.HEALTHY
+    pool_role: BackendPoolRole = BackendPoolRole.COLOCATED
+    compute_scale: float = Field(default=1.0, gt=0.0)
     total_kv_blocks: int = Field(gt=0)
     used_kv_blocks: int = Field(ge=0)
     running_requests: int = Field(ge=0)
@@ -112,6 +122,8 @@ class DispatchLease(BaseModel):
     task_id: str
     tenant_id: str
     backend_id: str
+    prefill_backend_id: str | None = None
+    estimated_kv_transfer_ms: float = Field(default=0.0, ge=0.0)
     reserved_kv_blocks: int = Field(default=0, ge=0)
     issued_ts_ms: float
 

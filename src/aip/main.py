@@ -14,10 +14,28 @@ from aip.backends import DesSimBackend, DesSimConfig, HttpOpenAIBackend
 from aip.clock import Clock, RealClock
 from aip.collector import InMemoryTraceCollector, SessionInferrer
 from aip.config import AIPSettings, BackendKind
+from aip.discovery import (
+    BackendEndpoint,
+    InMemorySharedStateStore,
+    K8sEndpointSliceDiscovery,
+    RedisSharedStateStore,
+    SharedStateStore,
+    StaticConfigDiscovery,
+)
 from aip.graph import build_hf_tokenizer_fn
 from aip.interfaces import InferenceBackend
+from aip.models import BackendPoolRole
 from aip.proxy import build_openai_proxy_router
 from aip.scheduler import PilotSchedulerService, build_scheduler_for_policy
+
+
+def _resolve_pool_role(raw_role: str | None) -> BackendPoolRole:
+    if not raw_role:
+        return BackendPoolRole.COLOCATED
+    try:
+        return BackendPoolRole(raw_role.strip().lower())
+    except ValueError:
+        return BackendPoolRole.COLOCATED
 
 
 def _build_backends(cfg: AIPSettings, clock: Clock) -> dict[str, InferenceBackend]:
@@ -27,18 +45,25 @@ def _build_backends(cfg: AIPSettings, clock: Clock) -> dict[str, InferenceBacken
                 backend_id=f"vllm-{idx}",
                 base_url=url,
                 default_total_kv_blocks=cfg.default_backend_kv_blocks,
+                pool_role=_resolve_pool_role(cfg.backend_roles.get(f"vllm-{idx}")),
+                compute_scale=max(0.25, cfg.backend_compute_scales.get(f"vllm-{idx}", 1.0)),
             )
             for idx, url in enumerate(cfg.backend_urls)
         }
+    sim_ids = sorted(cfg.backend_roles.keys()) if cfg.backend_roles else ["sim-0", "sim-1"]
     return {
-        "sim-0": DesSimBackend(
-            DesSimConfig(backend_id="sim-0", block_size=cfg.kv_block_size_tokens),
+        bid: DesSimBackend(
+            DesSimConfig(
+                backend_id=bid,
+                pool_role=_resolve_pool_role(cfg.backend_roles.get(bid)),
+                compute_scale=max(0.25, cfg.backend_compute_scales.get(bid, 1.0)),
+                block_size=cfg.kv_block_size_tokens,
+                kv_transfer_base_ms=cfg.kv_transfer_base_ms,
+                kv_transfer_ms_per_block=cfg.kv_transfer_ms_per_block,
+            ),
             clock=clock,
-        ),
-        "sim-1": DesSimBackend(
-            DesSimConfig(backend_id="sim-1", block_size=cfg.kv_block_size_tokens),
-            clock=clock,
-        ),
+        )
+        for bid in sim_ids
     }
 
 
@@ -47,6 +72,8 @@ def create_app(
     backends: Mapping[str, InferenceBackend] | None = None,
     clock: Clock | None = None,
     tokenizer_fn: Any = None,
+    shared_state: SharedStateStore | None = None,
+    discovery: Any | None = None,
 ) -> FastAPI:
     """Create the AgentInferencePilot FastAPI application."""
     cfg = settings or AIPSettings()
@@ -57,6 +84,47 @@ def create_app(
     backend_map: dict[str, InferenceBackend] = (
         dict(backends) if backends is not None else _build_backends(cfg, clk)
     )
+
+    resolved_state: SharedStateStore
+    if shared_state is not None:
+        resolved_state = shared_state
+    elif cfg.shared_state_backend == "redis":
+        resolved_state = RedisSharedStateStore(cfg.redis_url)
+    else:
+        resolved_state = InMemorySharedStateStore(clock=clk)
+
+    resolved_discovery = discovery
+    if resolved_discovery is None and cfg.discovery_mode == "k8s_endpointslice":
+        resolved_discovery = K8sEndpointSliceDiscovery(
+            namespace=cfg.k8s_namespace,
+            service_name=cfg.k8s_service_name,
+            label_selector=cfg.k8s_label_selector,
+            api_server=cfg.k8s_api_server,
+            extra_roles=cfg.backend_roles,
+            extra_scales=cfg.backend_compute_scales,
+        )
+    elif resolved_discovery is None and backends is None and cfg.backend_urls:
+        resolved_discovery = StaticConfigDiscovery(
+            [
+                BackendEndpoint(
+                    backend_id=f"vllm-{idx}",
+                    base_url=url,
+                    pool_role=_resolve_pool_role(cfg.backend_roles.get(f"vllm-{idx}")),
+                    compute_scale=max(0.25, cfg.backend_compute_scales.get(f"vllm-{idx}", 1.0)),
+                    total_kv_blocks=cfg.default_backend_kv_blocks,
+                )
+                for idx, url in enumerate(cfg.backend_urls)
+            ]
+        )
+
+    def _backend_factory(ep: BackendEndpoint) -> InferenceBackend:
+        return HttpOpenAIBackend(
+            backend_id=ep.backend_id,
+            base_url=ep.base_url,
+            default_total_kv_blocks=ep.total_kv_blocks or cfg.default_backend_kv_blocks,
+            pool_role=ep.pool_role,
+            compute_scale=ep.compute_scale,
+        )
 
     trace_collector = InMemoryTraceCollector()
     inferrer = SessionInferrer(
@@ -70,6 +138,11 @@ def create_app(
         settings=cfg,
         clock=clk,
         trace_sink=trace_collector,
+        shared_state=resolved_state,
+        discovery=resolved_discovery,
+        backend_factory=_backend_factory,
+        discovery_interval_ms=float(cfg.discovery_poll_interval_ms),
+        control_plane_id=cfg.control_plane_id or None,
     )
 
     @asynccontextmanager
@@ -79,7 +152,14 @@ def create_app(
             yield
         finally:
             await scheduler.stop()
-            for backend in backend_map.values():
+            if resolved_discovery is not None:
+                disc_close = getattr(resolved_discovery, "close", None)
+                if callable(disc_close):
+                    disc_res = disc_close()
+                    if hasattr(disc_res, "__await__"):
+                        await disc_res
+            await resolved_state.close()
+            for backend in list(scheduler.backends.values()):
                 close_fn = getattr(backend, "close", None)
                 if callable(close_fn):
                     res = close_fn()
@@ -94,6 +174,8 @@ def create_app(
     app.state.settings = cfg
     app.state.scheduler = scheduler
     app.state.trace_collector = trace_collector
+    app.state.shared_state = resolved_state
+    app.state.discovery = resolved_discovery
 
     app.include_router(
         build_openai_proxy_router(
@@ -207,6 +289,29 @@ def create_app(
                     "prefix_cache_hits_total": s.prefix_cache_hits_total,
                     "prefix_cache_queries_total": s.prefix_cache_queries_total,
                     "engine_prefix_hit_rate": round(s.engine_prefix_hit_rate, 4),
+                }
+                for s in snaps
+            ],
+        }
+
+    @app.get("/v1/aip/cluster")
+    async def aip_cluster() -> dict[str, Any]:
+        snaps = await scheduler.refresh_snapshots()
+        state_healthy = await resolved_state.ping()
+        return {
+            "control_plane_id": scheduler.control_plane_id,
+            "discovery_mode": cfg.discovery_mode,
+            "shared_state_backend": cfg.shared_state_backend,
+            "shared_state_healthy": state_healthy,
+            "pd_disaggregation_enabled": cfg.enable_pd_disaggregation,
+            "backends": [
+                {
+                    "backend_id": s.backend_id,
+                    "pool_role": s.pool_role.value,
+                    "compute_scale": round(s.compute_scale, 3),
+                    "health": s.health.value,
+                    "total_kv_blocks": s.total_kv_blocks,
+                    "used_kv_blocks": s.used_kv_blocks,
                 }
                 for s in snaps
             ],

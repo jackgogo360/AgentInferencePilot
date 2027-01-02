@@ -6,7 +6,7 @@ import httpx
 import orjson
 
 from aip.interfaces import BackendCompletion, BackendRequest, StreamChunk
-from aip.models import BackendHealth, BackendSnapshot
+from aip.models import BackendHealth, BackendPoolRole, BackendSnapshot
 
 _METRIC_LINE_RE = re.compile(
     r"^([a-zA-Z_:][a-zA-Z0-9_:]*)(?:\{([^}]*)\})?\s+([0-9eE.+_-]+)$"
@@ -24,11 +24,15 @@ class HttpOpenAIBackend:
         default_total_kv_blocks: int = 2048,
         timeout_s: float = 180.0,
         inject_stream_usage: bool = True,
+        pool_role: BackendPoolRole = BackendPoolRole.COLOCATED,
+        compute_scale: float = 1.0,
     ) -> None:
         self.backend_id = backend_id
         self.base_url = base_url.rstrip("/")
         self._default_total_kv_blocks = default_total_kv_blocks
         self._inject_stream_usage = inject_stream_usage
+        self.pool_role = pool_role
+        self.compute_scale = max(0.25, compute_scale)
         self._client = httpx.AsyncClient(
             base_url=self.base_url,
             timeout=httpx.Timeout(timeout_s, connect=5.0),
@@ -51,8 +55,19 @@ class HttpOpenAIBackend:
             return orjson.dumps(payload)
         return raw_body
 
+    def _build_headers(self, req: BackendRequest) -> dict[str, str]:
+        headers: dict[str, str] = {
+            "Content-Type": "application/json",
+            "X-AIP-Pool-Role": self.pool_role.value,
+        }
+        if req.remote_kv_source:
+            headers["X-AIP-Prefill-Backend"] = req.remote_kv_source
+        if req.extra_headers:
+            headers.update(req.extra_headers)
+        return headers
+
     async def generate_stream(self, req: BackendRequest) -> AsyncIterator[StreamChunk]:
-        headers = {"Content-Type": "application/json"}
+        headers = self._build_headers(req)
         body_bytes = self._prepare_stream_body(req.raw_body)
         first_seen = False
         generated_tokens = 0
@@ -119,7 +134,7 @@ class HttpOpenAIBackend:
                     )
 
     async def complete(self, req: BackendRequest) -> BackendCompletion:
-        headers = {"Content-Type": "application/json"}
+        headers = self._build_headers(req)
         resp = await self._client.post(
             "/v1/chat/completions",
             content=req.raw_body,
@@ -215,6 +230,8 @@ class HttpOpenAIBackend:
         return BackendSnapshot(
             backend_id=self.backend_id,
             health=BackendHealth.HEALTHY,
+            pool_role=self.pool_role,
+            compute_scale=self.compute_scale,
             total_kv_blocks=total_blocks,
             used_kv_blocks=used_blocks,
             running_requests=running,

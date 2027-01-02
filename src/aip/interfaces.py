@@ -23,6 +23,9 @@ class BackendRequest:
     max_output_tokens: int
     prefix_block_hashes: list[int]
     stream: bool = True
+    extra_headers: dict[str, str] | None = None
+    remote_kv_source: str | None = None
+    kv_transfer_ms: float = 0.0
 
 
 @dataclass(slots=True)

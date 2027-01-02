@@ -3,7 +3,7 @@ import contextlib
 import time
 import uuid
 from collections import deque
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from math import ceil
 from typing import Any
 
@@ -16,6 +16,12 @@ from aip.admission import (
 )
 from aip.clock import Clock, RealClock
 from aip.config import AIPSettings, PolicyKind
+from aip.discovery import (
+    BackendEndpoint,
+    EndpointDiff,
+    SharedStateStore,
+    diff_endpoints,
+)
 from aip.graph import DAGTracker
 from aip.interfaces import AdmissionPolicy, InferenceBackend, RoutingPolicy, TraceSink
 from aip.metrics import (
@@ -65,6 +71,11 @@ class PilotSchedulerService:
         enable_gray_circuit_breaker: bool = True,
         gray_failure_ttft_ratio: float = 3.0,
         gray_breaker_cooldown_ms: float = 2_000.0,
+        shared_state: SharedStateStore | None = None,
+        discovery: Any | None = None,
+        backend_factory: Callable[[BackendEndpoint], InferenceBackend] | None = None,
+        discovery_interval_ms: float = 2_000.0,
+        control_plane_id: str | None = None,
     ) -> None:
         self.policy_kind = policy_kind
         self.backends = dict(backends)
@@ -81,6 +92,11 @@ class PilotSchedulerService:
         self._enable_gray_circuit_breaker = enable_gray_circuit_breaker
         self._gray_failure_ttft_ratio = max(1.2, gray_failure_ttft_ratio)
         self._gray_breaker_cooldown_ms = max(50.0, gray_breaker_cooldown_ms)
+        self.shared_state = shared_state
+        self.discovery = discovery
+        self._backend_factory = backend_factory
+        self._discovery_interval_ms = max(100.0, discovery_interval_ms)
+        self.control_plane_id = control_plane_id or f"cp-{uuid.uuid4().hex[:8]}"
 
         self._active_leases: dict[str, tuple[InferenceRequestMeta, DispatchLease]] = {}
         self._backend_ttft_history: dict[str, deque[float]] = {}
@@ -91,8 +107,128 @@ class PilotSchedulerService:
         self._degraded_streak: dict[str, int] = {}
         self._half_open_probe_in_flight: dict[str, str] = {}
         self._last_snapshots: list[BackendSnapshot] = []
+        self._known_endpoints: dict[str, BackendEndpoint] = {}
+        self._last_event_seq = 0
         self._poll_task: asyncio.Task[None] | None = None
+        self._discovery_task: asyncio.Task[None] | None = None
         self._stopped = False
+
+    def add_backend(self, backend: InferenceBackend, *, backend_id: str | None = None) -> None:
+        """Dynamically register an inference backend instance."""
+        bid = backend_id or backend.backend_id
+        self.backends[bid] = backend
+        self._manual_health.pop(bid, None)
+        self._consecutive_failures.pop(bid, None)
+        self._degraded_until_ms.pop(bid, None)
+
+    async def remove_backend(self, backend_id: str) -> bool:
+        """Remove a backend from active scheduling and close its client cleanly."""
+        backend = self.backends.pop(backend_id, None)
+        if backend is None:
+            return False
+        self._manual_health.pop(backend_id, None)
+        self._consecutive_failures.pop(backend_id, None)
+        self._degraded_until_ms.pop(backend_id, None)
+        self._degraded_streak.pop(backend_id, None)
+        self._half_open_probe_in_flight.pop(backend_id, None)
+        invalidate = getattr(self.router, "invalidate_backend", None)
+        if callable(invalidate):
+            invalidate(backend_id)
+        invalidate_adm = getattr(self.admission, "invalidate_backend", None)
+        if callable(invalidate_adm):
+            invalidate_adm(backend_id)
+        close_fn = getattr(backend, "close", None)
+        if callable(close_fn):
+            res = close_fn()
+            if hasattr(res, "__await__"):
+                await res
+        return True
+
+    async def reconcile_endpoints(
+        self, endpoints: list[BackendEndpoint] | None = None
+    ) -> EndpointDiff:
+        """Reconcile active backends against a discovery EndpointSlice snapshot."""
+        if endpoints is not None:
+            diff = diff_endpoints(self._known_endpoints, endpoints)
+            self._known_endpoints = {ep.backend_id: ep for ep in endpoints}
+        elif self.discovery is not None:
+            sync_fn = getattr(self.discovery, "sync_diff", None)
+            if callable(sync_fn):
+                res = sync_fn()
+                diff = await res if hasattr(res, "__await__") else res
+                if isinstance(diff, EndpointDiff):
+                    for ep in diff.added + diff.updated + diff.draining:
+                        self._known_endpoints[ep.backend_id] = ep
+                    for bid in diff.removed_ids:
+                        self._known_endpoints.pop(bid, None)
+            else:
+                disc_once = await self.discovery.discover_once()
+                diff = diff_endpoints(self._known_endpoints, disc_once)
+                self._known_endpoints = {ep.backend_id: ep for ep in disc_once}
+        else:
+            return EndpointDiff()
+
+        for ep in diff.added:
+            if ep.backend_id not in self.backends and self._backend_factory is not None:
+                self.add_backend(self._backend_factory(ep), backend_id=ep.backend_id)
+            if not ep.ready or not ep.serving:
+                self._manual_health[ep.backend_id] = BackendHealth.UNHEALTHY
+
+        for ep in diff.draining:
+            if ep.backend_id not in self.backends and self._backend_factory is not None:
+                self.add_backend(self._backend_factory(ep), backend_id=ep.backend_id)
+            self.set_backend_drain(ep.backend_id, draining=True)
+
+        for ep in diff.updated:
+            existing = self.backends.get(ep.backend_id)
+            if existing is None and self._backend_factory is not None:
+                self.add_backend(self._backend_factory(ep), backend_id=ep.backend_id)
+                existing = self.backends.get(ep.backend_id)
+            if existing is not None:
+                prev_url = getattr(existing, "base_url", None)
+                if (
+                    isinstance(prev_url, str)
+                    and prev_url.rstrip("/") != ep.base_url.rstrip("/")
+                    and self._backend_factory is not None
+                ):
+                    await self.remove_backend(ep.backend_id)
+                    self.add_backend(self._backend_factory(ep), backend_id=ep.backend_id)
+                else:
+                    if hasattr(existing, "pool_role"):
+                        with contextlib.suppress(AttributeError):
+                            existing.pool_role = ep.pool_role
+                    if hasattr(existing, "compute_scale"):
+                        with contextlib.suppress(AttributeError):
+                            existing.compute_scale = ep.compute_scale
+                if ep.terminating:
+                    self.set_backend_drain(ep.backend_id, draining=True)
+                elif ep.ready and ep.serving:
+                    self.set_backend_drain(ep.backend_id, draining=False)
+                else:
+                    self._manual_health[ep.backend_id] = BackendHealth.UNHEALTHY
+
+        for bid in diff.removed_ids:
+            await self.remove_backend(bid)
+
+        return diff
+
+    async def _sync_remote_reserved_to_admission(self) -> None:
+        if self.shared_state is None:
+            return
+        set_remote = getattr(self.admission, "set_remote_reserved_blocks", None)
+        if not callable(set_remote):
+            return
+        with contextlib.suppress(Exception):
+            remote_map = await self.shared_state.get_all_reserved_blocks(
+                exclude_control_plane_id=self.control_plane_id
+            )
+            set_remote(sum(remote_map.values()))
+
+    async def _discovery_loop(self) -> None:
+        while not self._stopped and self.discovery is not None:
+            with contextlib.suppress(Exception):
+                await self.reconcile_endpoints()
+            await self._clock.sleep_ms(self._discovery_interval_ms)
 
     def set_backend_drain(self, backend_id: str, draining: bool = True) -> bool:
         """Mark or unmark a backend as DRAINING (refuse new sessions, finish active)."""
@@ -108,20 +244,29 @@ class PilotSchedulerService:
         return True
 
     async def start(self) -> None:
-        """Start background telemetry polling loop."""
+        """Start background telemetry polling and optional service discovery loops."""
         self._stopped = False
+        if self.discovery is not None:
+            with contextlib.suppress(Exception):
+                await self.reconcile_endpoints()
         await self.refresh_snapshots()
         if self._poll_task is None or self._poll_task.done():
             self._poll_task = asyncio.create_task(self._telemetry_loop())
+        if self.discovery is not None and (
+            self._discovery_task is None or self._discovery_task.done()
+        ):
+            self._discovery_task = asyncio.create_task(self._discovery_loop())
 
     async def stop(self) -> None:
-        """Stop background telemetry polling loop."""
+        """Stop background telemetry and discovery loops."""
         self._stopped = True
-        if self._poll_task is not None and not self._poll_task.done():
-            self._poll_task.cancel()
-            with contextlib.suppress(asyncio.CancelledError):
-                await self._poll_task
-        self._poll_task = None
+        for task_attr in ("_poll_task", "_discovery_task"):
+            task = getattr(self, task_attr)
+            if task is not None and not task.done():
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
+            setattr(self, task_attr, None)
 
     @property
     def last_snapshots(self) -> list[BackendSnapshot]:
@@ -138,12 +283,15 @@ class PilotSchedulerService:
 
         snaps: list[BackendSnapshot] = []
         apply_kv_events = getattr(self.router, "apply_kv_events", None)
-        for backend_id, backend in self.backends.items():
+        local_kv_events: list[Any] = []
+        for backend_id, backend in list(self.backends.items()):
             drain_kv = getattr(backend, "drain_kv_events", None)
             if callable(drain_kv):
                 kv_evs = drain_kv()
-                if kv_evs and callable(apply_kv_events):
-                    apply_kv_events(kv_evs)
+                if kv_evs:
+                    local_kv_events.extend(kv_evs)
+                    if callable(apply_kv_events):
+                        apply_kv_events(kv_evs)
 
             snap = await backend.get_snapshot()
             updates: dict[str, Any] = {}
@@ -227,6 +375,21 @@ class PilotSchedulerService:
 
         self._last_snapshots = snaps
         self.dispatch_gate.on_snapshots(snaps)
+        if self.shared_state is not None:
+            if local_kv_events:
+                with contextlib.suppress(Exception):
+                    await self.shared_state.publish_kv_events(
+                        self.control_plane_id, local_kv_events
+                    )
+            with contextlib.suppress(Exception):
+                seq, remote_evs = await self.shared_state.pull_kv_events(
+                    self._last_event_seq,
+                    exclude_emitter_id=self.control_plane_id,
+                )
+                self._last_event_seq = max(self._last_event_seq, seq)
+                if remote_evs and callable(apply_kv_events):
+                    apply_kv_events(remote_evs)
+            await self._sync_remote_reserved_to_admission()
         return snaps
 
     async def _telemetry_loop(self) -> None:
@@ -243,12 +406,12 @@ class PilotSchedulerService:
         if self.trace_sink is not None:
             await self.trace_sink.emit(event)
 
-    def _select_backend_with_exclusions(
+    def _select_dispatch_target(
         self,
         meta: InferenceRequestMeta,
         snapshots: Sequence[BackendSnapshot],
         exclude_backends: set[str] | None,
-    ) -> str:
+    ) -> tuple[str | None, str, float]:
         excl = exclude_backends or set()
         alive = [
             s
@@ -278,14 +441,21 @@ class PilotSchedulerService:
                     and now_ms >= self._degraded_until_ms.get(bid, 0.0)
                 ):
                     self._half_open_probe_in_flight[bid] = meta.request_id
-                    return bid
+                    return None, bid, 0.0
             eligible = healthy_only
 
         if isinstance(self.router, CacheAwareRouter):
-            return self.router.select_backend(
-                meta, eligible, exclude_backends=excl
-            )
-        return self.router.select_backend(meta, eligible)
+            return self.router.select_pd_pair(meta, eligible, exclude_backends=excl)
+        return None, self.router.select_backend(meta, eligible), 0.0
+
+    def _select_backend_with_exclusions(
+        self,
+        meta: InferenceRequestMeta,
+        snapshots: Sequence[BackendSnapshot],
+        exclude_backends: set[str] | None,
+    ) -> str:
+        _, backend_id, _ = self._select_dispatch_target(meta, snapshots, exclude_backends)
+        return backend_id
 
     async def acquire_schedule(
         self,
@@ -295,6 +465,15 @@ class PilotSchedulerService:
         t0 = time.perf_counter_ns()
         working_set = self.dag_tracker.register_arrival(meta)
         snapshots = await self.refresh_snapshots()
+        if (
+            self.shared_state is not None
+            and isinstance(self.router, CacheAwareRouter)
+            and self.router.get_session_pin(meta.session_id) is None
+        ):
+            with contextlib.suppress(Exception):
+                remote_pin = await self.shared_state.get_session_pin(meta.session_id)
+                if remote_pin and remote_pin in self.backends:
+                    self.router.set_session_pin(meta.session_id, remote_pin)
         t_wait_start_ms = self._clock.now_ms()
         t_pre_wait = time.perf_counter_ns()
 
@@ -337,7 +516,9 @@ class PilotSchedulerService:
 
         excluded = set(exclude_backends) if exclude_backends else set()
         try:
-            backend_id = self._select_backend_with_exclusions(meta, snapshots, excluded)
+            prefill_backend_id, backend_id, est_transfer_ms = self._select_dispatch_target(
+                meta, snapshots, excluded
+            )
         except RuntimeError:
             t1 = time.perf_counter_ns()
             overhead_ms = ((t_pre_wait - t0) + (t1 - t_post_wait)) / 1_000_000.0
@@ -383,8 +564,8 @@ class PilotSchedulerService:
                 excluded.add(backend_id)
                 fresh_snaps = await self.refresh_snapshots()
                 try:
-                    backend_id = self._select_backend_with_exclusions(
-                        meta, fresh_snaps, excluded
+                    prefill_backend_id, backend_id, est_transfer_ms = (
+                        self._select_dispatch_target(meta, fresh_snaps, excluded)
                     )
                 except RuntimeError:
                     t1 = time.perf_counter_ns()
@@ -433,18 +614,21 @@ class PilotSchedulerService:
                 if eligible_snaps:
                     try:
                         if isinstance(self.router, CacheAwareRouter):
-                            alt_id = self.router.select_backend(
+                            alt_prefill, alt_id, alt_xfer = self.router.select_pd_pair(
                                 meta, fresh_snaps, exclude_backends=reroute_excl
                             )
                         else:
                             alt_id = self.router.select_backend(meta, eligible_snaps)
+                            alt_prefill, alt_xfer = None, 0.0
                         alt_snap = snap_map.get(alt_id)
                         if (
                             alt_snap is not None
                             and alt_snap.kv_usage_ratio < 0.72
                             and self.dispatch_gate.queued_count(alt_id) == 0
                         ):
+                            prefill_backend_id = alt_prefill
                             backend_id = alt_id
+                            est_transfer_ms = alt_xfer
                         else:
                             backend_id = first_backend_id
                     except RuntimeError:
@@ -486,6 +670,10 @@ class PilotSchedulerService:
             raise
         queue_wait_ms = max(0.0, self._clock.now_ms() - t_wait_start_ms)
 
+        if prefill_backend_id == backend_id:
+            prefill_backend_id = None
+            est_transfer_ms = 0.0
+
         on_adm_disp = getattr(self.admission, "on_request_dispatched", None)
         if callable(on_adm_disp):
             on_adm_disp(meta, backend_id)
@@ -506,10 +694,21 @@ class PilotSchedulerService:
             task_id=meta.task_id,
             tenant_id=meta.tenant_id,
             backend_id=backend_id,
+            prefill_backend_id=prefill_backend_id,
+            estimated_kv_transfer_ms=est_transfer_ms,
             reserved_kv_blocks=reserved_blocks,
             issued_ts_ms=self._clock.now_ms(),
         )
         self._active_leases[lease.lease_id] = (meta, lease)
+        if self.shared_state is not None:
+            with contextlib.suppress(Exception):
+                await self.shared_state.allocate_kv_reservation(
+                    lease_id=lease.lease_id,
+                    control_plane_id=self.control_plane_id,
+                    backend_id=backend_id,
+                    blocks=reserved_blocks,
+                )
+                await self.shared_state.set_session_pin(meta.session_id, backend_id)
 
         t1 = time.perf_counter_ns()
         overhead_ms = max(
@@ -517,6 +716,14 @@ class PilotSchedulerService:
             ((t_pre_wait - t0) + (t1 - t_post_wait) - gate_waited_ns) / 1_000_000.0,
         )
         SCHEDULER_OVERHEAD_MS.labels(policy=self.policy_kind.value).observe(overhead_ms)
+
+        trace_meta: dict[str, str | int | float | bool] = {
+            "queue_wait_ms": round(queue_wait_ms, 3),
+            "scheduler_overhead_ms": round(overhead_ms, 4),
+            "role": meta.node_role.value,
+        }
+        if prefill_backend_id is not None:
+            trace_meta["prefill_backend_id"] = prefill_backend_id
 
         await self._emit(
             TraceEvent(
@@ -528,11 +735,7 @@ class PilotSchedulerService:
                 node_id=meta.node_id,
                 request_id=meta.request_id,
                 backend_id=backend_id,
-                metadata={
-                    "queue_wait_ms": round(queue_wait_ms, 3),
-                    "scheduler_overhead_ms": round(overhead_ms, 4),
-                    "role": meta.node_role.value,
-                },
+                metadata=trace_meta,
             )
         )
         return SchedulingDecision(
@@ -549,6 +752,9 @@ class PilotSchedulerService:
         is_terminal_node: bool = False,
     ) -> None:
         self.dispatch_gate.release(lease.backend_id)
+        if self.shared_state is not None:
+            with contextlib.suppress(Exception):
+                await self.shared_state.release_kv_reservation(lease.lease_id)
 
         record = self._active_leases.pop(lease.lease_id, None)
         meta: InferenceRequestMeta | None = record[0] if record is not None else None
@@ -735,6 +941,11 @@ def build_scheduler_for_policy(
     trace_sink: TraceSink | None = None,
     tenant_weights: dict[str, float] | None = None,
     fanout_cap_per_backend: int = 2,
+    shared_state: SharedStateStore | None = None,
+    discovery: Any | None = None,
+    backend_factory: Callable[[BackendEndpoint], InferenceBackend] | None = None,
+    discovery_interval_ms: float | None = None,
+    control_plane_id: str | None = None,
 ) -> PilotSchedulerService:
     """Construct a complete PilotSchedulerService wired for a given PolicyKind."""
     cfg = settings or AIPSettings(policy=policy_kind)
@@ -762,6 +973,9 @@ def build_scheduler_for_policy(
             block_size=cfg.kv_block_size_tokens,
             clock=clk,
             fanout_cap_per_backend=fanout_cap_per_backend,
+            enable_pd_disaggregation=cfg.enable_pd_disaggregation,
+            kv_transfer_base_ms=cfg.kv_transfer_base_ms,
+            kv_transfer_ms_per_block=cfg.kv_transfer_ms_per_block,
         )
         dispatch_gate = BackendDispatchGate(
             max_inflight_per_backend=cfg.max_backend_inflight, clock=clk, unlimited=True
@@ -805,6 +1019,9 @@ def build_scheduler_for_policy(
             clock=clk,
             fanout_cap_per_backend=fanout_cap_per_backend,
             queued_lookup=dispatch_gate.queued_count,
+            enable_pd_disaggregation=cfg.enable_pd_disaggregation,
+            kv_transfer_base_ms=cfg.kv_transfer_base_ms,
+            kv_transfer_ms_per_block=cfg.kv_transfer_ms_per_block,
         )
 
     return PilotSchedulerService(
@@ -821,6 +1038,15 @@ def build_scheduler_for_policy(
         enable_gray_circuit_breaker=cfg.enable_gray_circuit_breaker,
         gray_failure_ttft_ratio=cfg.gray_failure_ttft_ratio,
         gray_breaker_cooldown_ms=cfg.gray_breaker_cooldown_ms,
+        shared_state=shared_state,
+        discovery=discovery,
+        backend_factory=backend_factory,
+        discovery_interval_ms=(
+            discovery_interval_ms
+            if discovery_interval_ms is not None
+            else float(cfg.discovery_poll_interval_ms)
+        ),
+        control_plane_id=control_plane_id or (cfg.control_plane_id or None),
     )
 
 

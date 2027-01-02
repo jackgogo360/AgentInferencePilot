@@ -1,0 +1,54 @@
+services:
+  redis:
+    image: redis:7.2-alpine
+    ports:
+      - "6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 5
+
+  aip-proxy-1:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      AIP_POLICY: task_aware_full
+      AIP_BACKEND_TYPE: http
+      AIP_SHARED_STATE_BACKEND: redis
+      AIP_REDIS_URL: redis://redis:6379/0
+      AIP_CONTROL_PLANE_ID: proxy-1
+      AIP_ENABLE_PD_DISAGGREGATION: "true"
+    ports:
+      - "8080:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  aip-proxy-2:
+    build:
+      context: ..
+      dockerfile: deploy/Dockerfile
+    environment:
+      AIP_POLICY: task_aware_full
+      AIP_BACKEND_TYPE: http
+      AIP_SHARED_STATE_BACKEND: redis
+      AIP_REDIS_URL: redis://redis:6379/0
+      AIP_CONTROL_PLANE_ID: proxy-2
+      AIP_ENABLE_PD_DISAGGREGATION: "true"
+    ports:
+      - "8081:8080"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  prometheus:
+    image: prom/prometheus:v2.54.1
+    volumes:
+      - ./prometheus.yml:/etc/prometheus/prometheus.yml:ro
+    ports:
+      - "9090:9090"
+    depends_on:
+      - aip-proxy-1
+      - aip-proxy-2
